@@ -23,6 +23,7 @@ readonly POTATO_GITHUB_DIR=/opt/actions-runner
 readonly POTATO_FORGEJO_CONFIG=/etc/forgejo-runner/runner-config.yml
 readonly GITHUB_WORK_DIR=/opt/actions-runner/_work
 readonly GITHUB_DIAG_DIR=/opt/actions-runner/_diag
+readonly HOSTED_TOOL_CACHE=/opt/hostedtoolcache
 readonly FORGEJO_WORK_DIR=/home/runner/work
 readonly FORGEJO_SERVICE=forgejo-runner.service
 
@@ -205,16 +206,66 @@ clean_temp() {
   rm -f -- "$old_dirs"
 }
 
+# Recency of one cached tool/action version. Nested archive mtimes are
+# ignored: extracted JDKs keep the timestamps from the original tarball, so
+# walking the tree would make every install look unused. Prefer an explicit
+# .last-used stamp, then a sibling .complete marker, then the version
+# directory's own mtime (updated when the marker is created).
+cache_version_recency() {
+  local dir="$1" newest=0 ts f
+  if [[ -f "$dir/.last-used" ]]; then
+    stat -c %Y "$dir/.last-used" 2>/dev/null || printf '0\n'
+    return 0
+  fi
+  while IFS= read -r -d '' f; do
+    ts="$(stat -c %Y "$f" 2>/dev/null || echo 0)"
+    [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+    if ((ts > newest)); then
+      newest="$ts"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -name '*.complete' -print0 2>/dev/null)
+  if ((newest > 0)); then
+    printf '%s\n' "$newest"
+    return 0
+  fi
+  stat -c %Y "$dir" 2>/dev/null || printf '0\n'
+}
+
+cache_version_is_stale() {
+  local dir="$1" age_days="$2" recency now
+  [[ -d "$dir" ]] || return 1
+  recency="$(cache_version_recency "$dir")"
+  [[ "$recency" =~ ^[0-9]+$ ]] || recency=0
+  now="$(date +%s)"
+  ((now - recency > age_days * 86400))
+}
+
+# Delete a version directory together with any complete marker that belongs to
+# it. Markers live beside the arch tree inside the version directory
+# (`17.0.20-101/x64.complete`) or, rarely, as a sibling of the version dir.
+remove_cache_version() {
+  local dir="$1"
+  rm -rf -- "$dir"
+  rm -f -- "${dir}.complete"
+}
+
 # Drop downloaded action and runner-tool versions that have not been used for
-# a while. The newest version of each package is always kept so a job can
-# still find its tool without a re-download.
+# a while. Only the real version level is considered: `_tool/<name>/<version>`
+# and `_actions/<owner>/<repo>/<ref>`. Nested directories inside a kept
+# version (JDK `bin/`/`lib/`, action `dist/`, ...) are never treated as
+# versions, so pruning cannot leave a `.complete` marker on a gutted tree.
+# The newest version of each package is always kept.
 clean_cache_versions() {
-  local base="$1" age_days="$2" aggressive="$3" pkg dir newest
+  local base="$1" age_days="$2" aggressive="${3:-0}" pkg dir newest newest_ts ts pkg_depth
   [[ -d "$base" ]] || return 0
   if [[ "$aggressive" == 1 ]]; then
     find "$base" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
     return 0
   fi
+  case "$(basename -- "$base")" in
+    _actions) pkg_depth=2 ;;
+    *) pkg_depth=1 ;;
+  esac
   while IFS= read -r -d '' pkg; do
     local -a versions=()
     while IFS= read -r -d '' dir; do
@@ -222,17 +273,22 @@ clean_cache_versions() {
     done < <(find "$pkg" -mindepth 1 -maxdepth 1 -type d -print0)
     ((${#versions[@]} > 0)) || continue
     newest="${versions[0]}"
+    newest_ts="$(cache_version_recency "$newest")"
+    [[ "$newest_ts" =~ ^[0-9]+$ ]] || newest_ts=0
     for dir in "${versions[@]}"; do
-      if [[ "$dir" -nt "$newest" ]]; then
+      ts="$(cache_version_recency "$dir")"
+      [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+      if ((ts > newest_ts)); then
         newest="$dir"
+        newest_ts="$ts"
       fi
     done
     for dir in "${versions[@]}"; do
-      if [[ "$dir" != "$newest" ]] && workspace_is_stale "$dir" "$age_days"; then
-        rm -rf -- "$dir"
+      if [[ "$dir" != "$newest" ]] && cache_version_is_stale "$dir" "$age_days"; then
+        remove_cache_version "$dir"
       fi
     done
-  done < <(find "$base" -depth -mindepth 1 -type d -print0)
+  done < <(find "$base" -mindepth "$pkg_depth" -maxdepth "$pkg_depth" -type d -print0)
 }
 
 # Remove runner diagnostic logs. The runner never prunes them by itself.
@@ -253,6 +309,58 @@ HELPERS
 # so a workspace is judged stale in exactly the same way everywhere.
 # shellcheck source=/dev/null
 source <(write_cleanup_helpers)
+
+# Full /usr/local/sbin/runner-daily-cleanup body. Used by the golden-image
+# bootstrap and by fix-runner-tools.sh --apply so existing VMs receive the
+# same cache-pruning fix without rebuilding the snapshot.
+write_daily_cleanup_script() {
+  local destination="$1"
+  {
+    printf '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
+    write_shared_constants
+    write_cleanup_helpers
+    cat <<'DAILY'
+exec 9>/run/runner-daily-cleanup.lock
+flock -n 9 || exit 0
+
+# Never compete with a GitHub worker or a running Forgejo/Docker job. A
+# persistent timer will try again after the next daily trigger.
+if pgrep -u runner -f 'Runner.Worker' >/dev/null 2>&1 \
+   || docker ps -q | grep -q .; then
+  exit 0
+fi
+
+# Docker never prunes running containers or resources currently referenced by
+# them. Volumes are excluded unless the operator opted in explicitly, because
+# an unattached volume can still hold real data.
+docker container prune -f --filter 'until=24h'
+docker network prune -f --filter 'until=24h'
+docker image prune -af --filter 'until=168h'
+docker builder prune -af --filter 'until=24h' --keep-storage 2GB \
+  || docker builder prune -af --filter 'until=24h'
+if [[ "${DAILY_CLEANUP_VOLUMES:-0}" == 1 ]]; then
+  docker volume prune -af || docker volume prune -f
+fi
+
+for root in /opt/actions-runner/_work /home/runner/work; do
+  clean_workspaces "$root" 1 0
+  clean_temp "${root}/_temp" 1 0
+  clean_cache_versions "${root}/_actions" 30 0
+  clean_cache_versions "${root}/_tool" 30 0
+done
+clean_cache_versions /opt/hostedtoolcache 30 0
+clean_diag_logs /opt/actions-runner/_diag 7 0
+
+if command -v go >/dev/null 2>&1; then
+  runuser -u runner -- go clean -cache -testcache || true
+fi
+
+apt-get clean
+journalctl --vacuum-time=7d >/dev/null
+DAILY
+  } >"$destination"
+  chmod 0755 "$destination"
+}
 
 # ---------------------------------------------------------------------------
 # Guest cleaner
@@ -298,6 +406,7 @@ clean_workspaces "$work_dir" "$age_days" "$aggressive"
 clean_temp "${work_dir}/_temp" "$age_days" "$aggressive"
 clean_cache_versions "${work_dir}/_actions" "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_cache_versions "${work_dir}/_tool" "$CACHE_MAX_AGE_DAYS" "$aggressive"
+clean_cache_versions /opt/hostedtoolcache "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_diag_logs "$diag_dir" "$DIAG_MAX_AGE_DAYS" "$aggressive"
 
 if command -v go >/dev/null 2>&1; then
@@ -1132,6 +1241,7 @@ cleanup_local() {
     clean_temp "${work_root}/_temp" "$WORKSPACE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_cache_versions "${work_root}/_actions" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_cache_versions "${work_root}/_tool" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
+    clean_cache_versions "$HOSTED_TOOL_CACHE" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_diag_logs "$diag_root" "$DIAG_MAX_AGE_DAYS" "$AGGRESSIVE"
     if command -v go >/dev/null 2>&1; then
       runuser -u "$user" -- go clean -cache -testcache || true

@@ -378,6 +378,13 @@ install_github_runner() {
       (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER")
       service="$(cat "$GITHUB_DIR/.service")"
     fi
+    install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
+    if [[ -n "$service" ]]; then
+      install -d -m 0755 "/etc/systemd/system/${service}.d"
+      printf '[Service]\nEnvironment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache\n' \
+        >"/etc/systemd/system/${service}.d/tool-cache.conf"
+      systemctl daemon-reload
+    fi
     systemctl enable --now "$service"
     write_state
     log "🐈 $RUNNER_NAME is already configured; no duplicate registration was created."
@@ -423,8 +430,16 @@ install_github_runner() {
   [[ "$replace" != 1 ]] || args+=(--replace)
   (cd "$GITHUB_DIR" && runuser -u "$RUNNER_USER" -- ./config.sh "${args[@]}")
   token=""
-  (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER" && ./svc.sh start)
+  (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER")
   service="$(cat "$GITHUB_DIR/.service")"
+  install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
+  if [[ -n "$service" ]]; then
+    install -d -m 0755 "/etc/systemd/system/${service}.d"
+    printf '[Service]\nEnvironment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache\n' \
+      >"/etc/systemd/system/${service}.d/tool-cache.conf"
+    systemctl daemon-reload
+  fi
+  (cd "$GITHUB_DIR" && ./svc.sh start)
   systemctl is-active --quiet "$service" || die "GitHub runner service failed to start."
   write_state
   log "🐈✨ $RUNNER_NAME joined GitHub organization $ORG / $RUNNER_GROUP."
@@ -612,9 +627,11 @@ main() {
   esac
   TEMP_DIR="$(mktemp -d -t potato-runner.XXXXXXXX)"; chmod 700 "$TEMP_DIR"
   preflight
+  # Runner basics only. Never install postgresql: CI services run in containers.
   host_apt ca-certificates curl git gnupg jq sudo tar gzip
   ensure_optional_swap
   ensure_runner_user
+  install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
   choose_available_cakecat_name
   assert_state_matches
   if [[ "$RUNNER_PROVIDER" == github ]]; then

@@ -10,6 +10,37 @@ provider credentials or a configured runner.
 Existing Docker on the host is not installed, removed, reconfigured, or restarted.
 Docker is installed inside the VMs.
 
+## Container-first CI
+
+Runner hosts provision **Docker and the runner basics only**. The flutter class
+(`RUNNER_CLASS=flutter`) is the exception: it also installs JDK 17, Android
+cmdline-tools / platform-tools / `android-35` / build-tools 35.0.0, and Flutter.
+**No class installs or configures a host Postgres.** CI services (Postgres,
+Redis, and the like) run as a per-job container, published on loopback and a
+non-default port, then gated with `pg_isready`. That is the yukihime pattern:
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    ports: ['127.0.0.1:55432:5432']
+    env:
+      POSTGRES_PASSWORD: postgres
+steps:
+  - run: pg_isready -h 127.0.0.1 -p 55432
+```
+
+Leftover host clusters from earlier CI runs are detected by `fix-runner-tools.sh`
+and reported. Removing them is a manual step.
+
+GitHub Actions tool caches live at `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`,
+outside the work directory, so workspace cleanup cannot leave a half-written
+tree under `_work/_tool`. Daily and on-demand cleanup prune both the new
+location and any leftover `_work/_tool` / `_actions` caches. Pruning happens
+only at the tool/version level (`_tool/<name>/<version>`, `_actions/<owner>/<repo>/<ref>`):
+a version directory is removed together with its `.complete` marker, and nested
+`bin/` / `lib/` / `dist/` trees are never treated as versions.
+
 ## Direct runner on a small Ubuntu host (Mikr.us potato)
 
 `provision-potato-runner.sh` installs exactly one persistent runner directly on
@@ -37,11 +68,17 @@ sudo ./provision-potato-runner.sh
 
 GitHub automatically supplies `self-hosted`, `Linux`, and the architecture label
 (`X64` on an amd64 Mikr.us). The provisioner adds `cakecat`, `potato`, and
-`mikrus`, allowing either a broad or narrow workflow selector:
+`mikrus`. Keep `cakecat-madeira` (and any other potato) **only for light jobs
+that need no database or service containers**, and target it with the dedicated
+`cakecat` label:
 
 ```yaml
-runs-on: [self-hosted, Linux, X64, cakecat, potato, mikrus]
+runs-on: [self-hosted, cakecat]
 ```
+
+Do not use bare `self-hosted` or `[self-hosted, Linux, X64]` for jobs that need
+Docker, Postgres, or sudo: those selectors can still land on the potato. Send
+container/DB work to a class label such as `seele`, `docker`, or `flutter`.
 
 To use the same potato with Forgejo instead, select `RUNNER_PROVIDER=forgejo`
 and provide `FORGEJO_URL`, `FORGEJO_API_TOKEN`, and a narrow
@@ -64,6 +101,53 @@ sudo ./provision-potato-runner.sh --cleanup
 Cleanup requires the matching provider token and settings. It removes the
 managed service, files, and remote runner registration, but retains the Linux
 user and leaves Docker untouched.
+
+## Runner classes and routing
+
+| Class | How it is provisioned | Host tools | Target with |
+|---|---|---|---|
+| seele / topaz-small | `provision-seele-runners.sh` (`.env` / `.env.topaz-small.example`) | Docker + runner basics | `seele`, `topaz`, `docker` |
+| flutter | `provision-seele-runners.sh` with `RUNNER_CLASS=flutter` (`.env.topaz-flutter.example`) | Docker + JDK 17 + Android SDK pieces + Flutter | `flutter` |
+| potato / cakecat | `provision-potato-runner.sh` | existing host Docker + runner basics | `cakecat` (light, no-DB jobs only) |
+
+`github-runner-r220-1` and `github-runner-r220-2` are **retired**. They are not
+managed by this repo and have no Docker. Do not route jobs there; replace them
+with a Seele or potato host provisioned from this repository.
+
+Every GitHub runner still receives the automatic `self-hosted`, `Linux`, and
+`X64` labels. Workflows should use a class label so jobs do not hop between
+seele, flutter, and cakecat by accident.
+
+## Repairing tool caches (`fix-runner-tools.sh`)
+
+`fix-runner-tools.sh` is idempotent maintenance for persistent runner VMs. It
+is **dry-run by default**, reuses `--vm` / `--incus` / `--local`, and never
+touches runner registration or credentials.
+
+```bash
+sudo ./fix-runner-tools.sh --dry-run
+sudo ./fix-runner-tools.sh --vm topaz-flutter-trotter-01
+sudo ./fix-runner-tools.sh --apply --vm topaz-flutter-trotter-01
+sudo ./fix-runner-tools.sh --apply --local
+```
+
+On each target it:
+
+- checks free disk on `/`
+- validates cached JDKs with `bin/java -version` (and Node / Go / Flutter trees
+  the same way), and with `--apply` removes a broken **version directory
+  together with its `.complete` markers**
+- clears the Android SDK download cache and half-installed or broken
+  `platform-tools` (`adb version`)
+- reports stray host Postgres clusters (`pg_lsclusters`, `ss -ltnp`) and never
+  configures, starts, or stops them
+- reports host drift (apparmor sysctl, dummy addresses, a `sumomo` user, PHP
+  alternatives, containers older than ~24h)
+- with `--apply`, installs the corrected `/usr/local/sbin/runner-daily-cleanup`
+  (existing clones keep the old golden-image copy until this runs or they are
+  rebuilt) and writes a systemd drop-in for `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`
+
+An active `Runner.Worker` turns the visit into a report-only run.
 
 ## On-demand disk cleanup
 
@@ -88,9 +172,12 @@ a job today keeps a fresh timestamp while the checkouts underneath it are still
 weeks old. Old checkouts of an actively used repository are therefore removed
 as well. Downloaded Actions and runner-tool versions are kept by default, but a
 version that has not been used for 30 days is pruned while the newest version
-of each package is always retained. GitHub runners keep their workspaces in
-`/opt/actions-runner/_work`, Forgejo runners in `/home/runner/work`; both are
-covered.
+of each package is always retained. Pruning only considers the version
+directory (`_tool/<name>/<version>`, `_actions/<owner>/<repo>/<ref>`, and
+`/opt/hostedtoolcache/<name>/<version>`). Nested `bin/` / `lib/` trees are not
+versions, and a `.complete` marker is never left behind without its tree.
+GitHub runners keep their workspaces in `/opt/actions-runner/_work`, Forgejo
+runners in `/home/runner/work`; both are covered.
 
 `--aggressive` additionally removes all unused images/build cache and reusable
 GitHub Actions/tool caches. Docker volumes are not pruned by default; add the
@@ -258,8 +345,10 @@ disk accounting calls are not needed.
   available. Otherwise a non-destructive loop-backed Btrfs pool is created, with
   loop-backed LVM-thin as the fallback.
 - `seele-base`, an Ubuntu 24.04 VM with Docker, build tools, `sudo`, and a `runner`
-  user that has passwordless sudo and Docker access. The golden VM also carries
-  persistent guest swap and a daily cleanup timer, so every clone inherits both.
+  user that has passwordless sudo and Docker access. Host Postgres is never
+  installed. The flutter class golden image also carries JDK 17, Android SDK
+  pieces, and Flutter. The golden VM also carries persistent guest swap, a
+  daily cleanup timer, and `/opt/hostedtoolcache`, so every clone inherits them.
 - The stopped snapshot `seele-base/golden-v1`.
 - The requested runner VMs, registered with GitHub's `Default` group or the
   selected Forgejo scope and managed by systemd.
@@ -369,6 +458,7 @@ Useful settings:
 |---|---:|---|
 | `RUNNER_COUNT` | `2` | Creates deterministic names through `selee-trotter-NN`. |
 | `RUNNER_LABELS` | `seele,selee-trotter,docker` | Extra comma-separated GitHub labels. |
+| `RUNNER_CLASS` | `general` | `general` = Docker + runner basics. `flutter` also installs JDK 17, Android SDK pieces, and Flutter. Never installs host Postgres. |
 | `VM_CPUS` / `VM_MEMORY` / `VM_DISK` | `2` / `1536MiB` / `15GiB` | Per-VM limits. |
 | `HOST_SWAP_SIZE` | `2G` | Creates `/swapfile` only when the host has no active swap. |
 | `GUEST_SWAP_SIZE` | `1G` | Persistent swap baked into the golden VM and its clones. |
@@ -383,8 +473,10 @@ Useful settings:
 ### Multiple runner classes on one host
 
 Use a separate env file, runner prefix, and base VM for every hardware class.
-The fleets can share the same Incus profile, network and storage pool. For
-example, provision a Flutter class and then a smaller general-purpose class:
+The fleets can share the same Incus profile, network and storage pool. Example
+files `.env.topaz-flutter.example` and `.env.topaz-small.example` list labels,
+sizes, and the class tool contract. Copy them locally (never commit a filled
+`.env.*`) and provision a Flutter class, then a smaller general-purpose class:
 
 ```bash
 sudo ENV_FILE="$PWD/.env.topaz-flutter" ./provision-seele-runners.sh
@@ -393,6 +485,8 @@ sudo ENV_FILE="$PWD/.env.topaz-small" ./provision-seele-runners.sh
 
 `RUNNER_LABELS` is applied during the first GitHub registration, so workflows
 can select only the larger workers with `runs-on: [self-hosted, flutter]`.
+`RUNNER_CLASS=flutter` is what actually installs the Android/Flutter host
+toolchain into that class's golden image; labels alone do not.
 Changing labels in the env does not silently re-register an existing runner;
 update its labels in GitHub or recreate that fleet deliberately. Each VM stores
 its fleet prefix as an ownership marker. `--cleanup` with one env file removes
@@ -456,11 +550,13 @@ existing clones are intentionally not mutated behind your back.
 With `DAILY_CLEANUP=1`, every runner VM gets a persistent systemd timer. Once per
 day, with a randomized delay, it removes stopped containers and unused networks
 older than 24 hours, unused images older than 7 days, old builder cache, stale
-job workspaces, unused action and runner-tool versions older than 30 days,
-runner diagnostic logs older than 7 days, apt cache, and journals older than 7
-days. A workspace counts as stale when none of its files were touched recently,
-so old checkouts of a repository that is still in use are removed as well.
-Downloaded actions and tool caches are preserved, and Docker volumes are never pruned. The
+job workspaces, unused action and runner-tool versions older than 30 days
+(whole version directories plus their `.complete` markers, never the files
+inside a kept version), runner diagnostic logs older than 7 days, apt cache,
+and journals older than 7 days. A workspace counts as stale when none of its
+files were touched recently, so old checkouts of a repository that is still in
+use are removed as well. Downloaded actions and tool caches are preserved at
+the newest version, and Docker volumes are never pruned. The
 whole run is skipped while a GitHub worker or any Docker container is active.
 The timer cleans guests only; host Docker remains untouched.
 
@@ -677,22 +773,22 @@ systemd timer makes the 14-day auto-removal self-healing.
 
 ## Workflow
 
-The standard labels are retained, so the requested minimal selector works:
+Do **not** use bare `self-hosted` or `[self-hosted, Linux, X64]`: those selectors
+can land on `cakecat-madeira` (light potato, no passwordless sudo by default) or
+on a retired r220 host. Target a class label:
 
 ```yaml
 jobs:
   build:
-    runs-on: self-hosted
+    runs-on: [self-hosted, seele]
     steps:
       - uses: actions/checkout@v4
       - run: docker version
 ```
 
-With more self-hosted fleets, prefer a narrower selector to avoid sending a job to
-the wrong machine:
-
 ```yaml
-runs-on: [self-hosted, Linux, X64, seele]
+runs-on: [self-hosted, flutter]    # Android / Gradle / Flutter jobs
+runs-on: [self-hosted, cakecat]    # light jobs with no DB or service containers
 ```
 
 ## Safe migration from the partial old setup

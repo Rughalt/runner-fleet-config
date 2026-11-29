@@ -33,7 +33,7 @@ load_local_env() {
       MIN_HOST_RAM_MIB|MIN_HOST_DISK_GIB|FORGEJO_URL|FORGEJO_TOKEN|FORGEJO_API_TOKEN|\
       FORGEJO_RUNNER_VERSION|FORGEJO_RUNNER_COUNT|FORGEJO_RUNNER_PREFIX|FORGEJO_SCOPE|\
       FORGEJO_LABELS|RUNNER_PROVIDER|HOST_SWAP_SIZE|GUEST_SWAP_SIZE|DAILY_CLEANUP|\
-      DAILY_CLEANUP_VOLUMES)
+      DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION)
         if [[ ! -v "$key" ]]; then
           printf -v "$key" '%s' "$value"
           export "$key"
@@ -73,6 +73,8 @@ HOST_SWAP_SIZE="${HOST_SWAP_SIZE:-2G}"
 GUEST_SWAP_SIZE="${GUEST_SWAP_SIZE:-1G}"
 DAILY_CLEANUP="${DAILY_CLEANUP:-1}"
 DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}"
+RUNNER_CLASS="${RUNNER_CLASS:-general}"
+FLUTTER_VERSION="${FLUTTER_VERSION:-3.44.1}"
 RUNNER_VERSION="${RUNNER_VERSION:-latest}"
 RUNNER_LABELS="${RUNNER_LABELS:-seele,selee-trotter,docker}"
 FORGEJO_URL="${FORGEJO_URL:-}"
@@ -133,6 +135,8 @@ Common settings:
   DAILY_CLEANUP=1          Daily Docker/cache cleanup timer inside runner VMs.
   DAILY_CLEANUP_VOLUMES=1  Also prune unused Docker volumes in that timer. Off by
                           default: an unattached volume can still hold real data.
+  RUNNER_CLASS=general     Host tools: Docker + runner basics. `flutter` also
+                          installs JDK 17, Android SDK pieces, and Flutter.
   INCUS_STORAGE_POOL=name  Reuse an existing Incus btrfs/lvm/zfs pool.
   POOL_SIZE_GIB=40         Size for a new safe loop-backed pool.
   RUNNER_VERSION=latest    Or pin, for example 2.328.0 (without "v").
@@ -172,6 +176,11 @@ esac
 [[ "$GUEST_SWAP_SIZE" =~ ^(0|[1-9][0-9]*[MG])$ ]] || die "GUEST_SWAP_SIZE must be 0 or look like 1G/1024M."
 [[ "$DAILY_CLEANUP" =~ ^[01]$ ]] || die "DAILY_CLEANUP must be 0 or 1."
 [[ "$DAILY_CLEANUP_VOLUMES" =~ ^[01]$ ]] || die "DAILY_CLEANUP_VOLUMES must be 0 or 1."
+[[ "$RUNNER_CLASS" =~ ^(general|flutter)$ ]] || die "RUNNER_CLASS must be general or flutter."
+[[ "$FLUTTER_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || die "FLUTTER_VERSION looks invalid."
+if [[ "$RUNNER_LABELS" == *flutter* && "$RUNNER_CLASS" != flutter ]]; then
+  warn "RUNNER_LABELS includes flutter but RUNNER_CLASS=$RUNNER_CLASS; JDK/Android/Flutter will not be installed on the host."
+fi
 if [[ "$RUNNER_PROVIDER" == forgejo ]]; then
   FORGEJO_URL="${FORGEJO_URL%/}"
   [[ "$FORGEJO_URL" =~ ^https://([^/:]+)(:([0-9]+))?$ ]] \
@@ -820,8 +829,13 @@ if ! apt_run "$force4" update; then
   force4=1
 fi
 
+# Host Postgres is never installed. CI must run Postgres as a per-job
+# container (`services:` / `docker run`) on loopback and a non-default port.
 packages=(build-essential ca-certificates cloud-guest-utils curl docker.io docker-compose-v2 git jq libicu-dev libkrb5-3 libssl-dev
           pkg-config rsync sudo tar unzip xz-utils zip zlib1g)
+if [[ "${RUNNER_CLASS:-general}" == flutter ]]; then
+  packages+=(openjdk-17-jdk-headless)
+fi
 if ! apt_run "$force4" install -y --no-install-recommends "${packages[@]}"; then
   [[ "${APT_FORCE_IPV4:-auto}" != 0 ]] || exit 1
   echo "apt install failed; retrying with Acquire::ForceIPv4=true" >&2
@@ -838,6 +852,55 @@ printf 'runner ALL=(ALL) NOPASSWD:ALL\n' >/etc/sudoers.d/90-runner
 visudo -cf /etc/sudoers.d/90-runner
 systemctl enable --now docker
 install -d -o runner -g runner -m 0755 /opt/actions-runner
+install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
+
+install_flutter_android_toolchain() {
+  local sdk=/opt/android-sdk flutter_dir=/opt/flutter tmp zip java_home sdkmanager
+  case "$(dpkg --print-architecture)" in
+    amd64) java_home=/usr/lib/jvm/java-17-openjdk-amd64 ;;
+    arm64) java_home=/usr/lib/jvm/java-17-openjdk-arm64 ;;
+    *) echo "Unsupported guest architecture for the flutter class" >&2; exit 1 ;;
+  esac
+  [[ -x "$java_home/bin/java" ]] || { echo "openjdk 17 is missing at $java_home" >&2; exit 1; }
+  install -d -o runner -g runner -m 0755 "$sdk" "$flutter_dir"
+  if [[ ! -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]]; then
+    tmp="$(mktemp -d)"
+    zip="$tmp/cmdline-tools.zip"
+    curl -fL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 300 \
+      'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip' \
+      -o "$zip"
+    unzip -q "$zip" -d "$tmp"
+    install -d -o runner -g runner -m 0755 "$sdk/cmdline-tools/latest"
+    cp -a "$tmp/cmdline-tools/." "$sdk/cmdline-tools/latest/"
+    rm -rf -- "$tmp"
+    chown -R runner:runner "$sdk"
+  fi
+  sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+  yes | runuser -u runner -- env JAVA_HOME="$java_home" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+    "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null || true
+  runuser -u runner -- env JAVA_HOME="$java_home" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+    "$sdkmanager" --sdk_root="$sdk" --install \
+    'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+  if [[ ! -x "$flutter_dir/bin/flutter" ]]; then
+    rm -rf -- "$flutter_dir"
+    git clone --depth 1 --branch "${FLUTTER_VERSION:-3.44.1}" \
+      https://github.com/flutter/flutter.git "$flutter_dir"
+    chown -R runner:runner "$flutter_dir"
+  fi
+  runuser -u runner -- env ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+    "$flutter_dir/bin/flutter" config --no-analytics --android-sdk "$sdk"
+  cat >/etc/profile.d/runner-flutter.sh <<PATHS
+export JAVA_HOME="\${JAVA_HOME:-$java_home}"
+export ANDROID_HOME=/opt/android-sdk
+export ANDROID_SDK_ROOT=/opt/android-sdk
+export PATH="/opt/flutter/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:\$PATH"
+PATHS
+  chmod 0644 /etc/profile.d/runner-flutter.sh
+}
+
+if [[ "${RUNNER_CLASS:-general}" == flutter ]]; then
+  install_flutter_android_toolchain
+fi
 
 if [[ "${GUEST_SWAP_SIZE:-1G}" != 0 ]]; then
   swapfile=/swapfile
@@ -925,11 +988,55 @@ clean_temp() {
   rm -f -- "$old_dirs"
 }
 
+# Recency of one cached tool/action version. Nested archive mtimes are
+# ignored: extracted JDKs keep the timestamps from the original tarball.
+cache_version_recency() {
+  local dir="$1" newest=0 ts f
+  if [[ -f "$dir/.last-used" ]]; then
+    stat -c %Y "$dir/.last-used" 2>/dev/null || printf '0\n'
+    return 0
+  fi
+  while IFS= read -r -d '' f; do
+    ts="$(stat -c %Y "$f" 2>/dev/null || echo 0)"
+    [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+    if ((ts > newest)); then
+      newest="$ts"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -name '*.complete' -print0 2>/dev/null)
+  if ((newest > 0)); then
+    printf '%s\n' "$newest"
+    return 0
+  fi
+  stat -c %Y "$dir" 2>/dev/null || printf '0\n'
+}
+
+cache_version_is_stale() {
+  local dir="$1" age_days="$2" recency now
+  [[ -d "$dir" ]] || return 1
+  recency="$(cache_version_recency "$dir")"
+  [[ "$recency" =~ ^[0-9]+$ ]] || recency=0
+  now="$(date +%s)"
+  ((now - recency > age_days * 86400))
+}
+
+remove_cache_version() {
+  local dir="$1"
+  rm -rf -- "$dir"
+  rm -f -- "${dir}.complete"
+}
+
 # Drop downloaded action and runner-tool versions that have not been used for
-# a while. The newest version of each package is always kept.
+# a while. Only the real version level is considered: `_tool/<name>/<version>`
+# and `_actions/<owner>/<repo>/<ref>`. Nested directories inside a kept
+# version are never treated as versions, so pruning cannot leave a `.complete`
+# marker on a gutted tree. The newest version of each package is always kept.
 clean_cache_versions() {
-  local base="$1" age_days="$2" pkg dir newest
+  local base="$1" age_days="$2" pkg dir newest newest_ts ts pkg_depth
   [[ -d "$base" ]] || return 0
+  case "$(basename -- "$base")" in
+    _actions) pkg_depth=2 ;;
+    *) pkg_depth=1 ;;
+  esac
   while IFS= read -r -d '' pkg; do
     local -a versions=()
     while IFS= read -r -d '' dir; do
@@ -937,28 +1044,34 @@ clean_cache_versions() {
     done < <(find "$pkg" -mindepth 1 -maxdepth 1 -type d -print0)
     ((${#versions[@]} > 0)) || continue
     newest="${versions[0]}"
+    newest_ts="$(cache_version_recency "$newest")"
+    [[ "$newest_ts" =~ ^[0-9]+$ ]] || newest_ts=0
     for dir in "${versions[@]}"; do
-      if [[ "$dir" -nt "$newest" ]]; then
+      ts="$(cache_version_recency "$dir")"
+      [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+      if ((ts > newest_ts)); then
         newest="$dir"
+        newest_ts="$ts"
       fi
     done
     for dir in "${versions[@]}"; do
-      if [[ "$dir" != "$newest" ]] && workspace_is_stale "$dir" "$age_days"; then
-        rm -rf -- "$dir"
+      if [[ "$dir" != "$newest" ]] && cache_version_is_stale "$dir" "$age_days"; then
+        remove_cache_version "$dir"
       fi
     done
-  done < <(find "$base" -depth -mindepth 1 -type d -print0)
+  done < <(find "$base" -mindepth "$pkg_depth" -maxdepth "$pkg_depth" -type d -print0)
 }
 
 # Remove stale job workspaces but preserve downloaded actions and tools.
 # GitHub runners work in /opt/actions-runner/_work, Forgejo runners in
-# /home/runner/work.
+# /home/runner/work. The runner tool cache may also live outside _work.
 for root in /opt/actions-runner/_work /home/runner/work; do
   clean_workspaces "$root" 1
   clean_temp "${root}/_temp" 1
   clean_cache_versions "${root}/_actions" 30
   clean_cache_versions "${root}/_tool" 30
 done
+clean_cache_versions /opt/hostedtoolcache 30
 
 # Runner diagnostic logs are never pruned by the runner itself.
 if [[ -d /opt/actions-runner/_diag ]]; then
@@ -1054,6 +1167,7 @@ ensure_base_vm() {
     incus exec "$BASE_VM" --env APT_FORCE_IPV4="$APT_FORCE_IPV4" \
       --env GUEST_SWAP_SIZE="$GUEST_SWAP_SIZE" --env DAILY_CLEANUP="$DAILY_CLEANUP" \
       --env DAILY_CLEANUP_VOLUMES="$DAILY_CLEANUP_VOLUMES" \
+      --env RUNNER_CLASS="$RUNNER_CLASS" --env FLUTTER_VERSION="$FLUTTER_VERSION" \
       -- bash /root/base-bootstrap.sh
     incus exec "$BASE_VM" -- rm -f /root/base-bootstrap.sh
   fi
@@ -1341,6 +1455,14 @@ args=(--unattended --url "https://github.com/$ORG" --token "$token" --name "$VM_
 [[ "$REPLACE" != 1 ]] || args+=(--replace)
 runuser -u runner -- ./config.sh "${args[@]}"
 ./svc.sh install runner
+install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
+service="$(cat .service)"
+install -d -m 0755 "/etc/systemd/system/${service}.d"
+cat >"/etc/systemd/system/${service}.d/tool-cache.conf" <<'DROPIN'
+[Service]
+Environment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+DROPIN
+systemctl daemon-reload
 ./svc.sh start
 systemctl is-active --quiet "$(cat .service)"
 GUEST
@@ -1373,6 +1495,15 @@ ensure_runner_vm() {
     fi
     service_name="$(incus exec "$name" -- sh -c 'cat /opt/actions-runner/.service 2>/dev/null' || true)"
     [[ -n "$service_name" ]] || die "$name is configured but its service metadata is missing."
+    incus exec "$name" -- bash -c '
+      install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
+      service="$(cat /opt/actions-runner/.service 2>/dev/null || true)"
+      [[ -n "$service" ]] || exit 0
+      install -d -m 0755 "/etc/systemd/system/${service}.d"
+      printf "[Service]\nEnvironment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache\n" \
+        >"/etc/systemd/system/${service}.d/tool-cache.conf"
+      systemctl daemon-reload
+    '
     incus exec "$name" -- systemctl enable --now "$service_name"
     log "$name is already configured; no duplicate registration performed."
     return
