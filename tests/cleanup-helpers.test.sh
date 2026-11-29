@@ -193,6 +193,20 @@ check "the newest node version is kept" test -f "$TWO_ROOT/node/20.11.1/x64/bin/
 check "the newest node complete marker remains" test -f "$TWO_ROOT/node/20.11.1/x64.complete"
 
 echo
+echo "== .completed markers and recency =="
+
+COMPLETED_DIR="$WORK/completed/_actions/actions/checkout/v3"
+mkdir -p "$COMPLETED_DIR"
+echo x >"$COMPLETED_DIR/action.yml"
+touch "${COMPLETED_DIR}.complete" "${COMPLETED_DIR}.completed"
+remove_cache_version "$COMPLETED_DIR"
+check "remove_cache_version deletes the version directory" test ! -d "$COMPLETED_DIR"
+check "remove_cache_version deletes a sibling .complete marker" test ! -e "${COMPLETED_DIR}.complete"
+check "remove_cache_version deletes a sibling .completed marker" test ! -e "${COMPLETED_DIR}.completed"
+check "cache_version_recency does not use .last-used" \
+  bash -c '! grep -q last-used "$1"' _ "$SCRIPT_DIR/cleanup-runner-disks.sh"
+
+echo
 echo "== runner diagnostic logs =="
 
 DIAG_ROOT="$WORK/diag"
@@ -230,8 +244,16 @@ check "the daily cleanup script is valid bash" bash -n "$DAILY"
 check "the daily cleanup prunes hostedtoolcache" grep -q '/opt/hostedtoolcache' "$DAILY"
 check "the daily cleanup does not walk every nested directory as a version" \
   bash -c "! grep -q 'find \"\$base\" -depth -mindepth 1 -type d' '$DAILY'"
-check "the golden-image daily cleanup uses a fixed package depth" \
-  grep -q 'pkg_depth=2' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "the daily cleanup uses a fixed package depth" grep -q 'pkg_depth=2' "$DAILY"
+check "the daily cleanup does not use .last-used" \
+  bash -c '! grep -q last-used "$1"' _ "$DAILY"
+check "the golden-image bootstrap installs the generated daily cleanup" \
+  grep -q 'write_daily_cleanup_script' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "the golden-image bootstrap does not embed its own cleanup helpers" \
+  bash -c '! grep -q cache_version_recency "$1"' _ "$SCRIPT_DIR/provision-seele-runners.sh"
+check "commandlinetools zip is sha256-verified before unzip" \
+  grep -q '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' \
+    "$SCRIPT_DIR/provision-seele-runners.sh"
 check "golden-image packages omit postgresql" \
   bash -c "! grep -A3 '^packages=(' '$SCRIPT_DIR/provision-seele-runners.sh' | grep -q postgresql"
 

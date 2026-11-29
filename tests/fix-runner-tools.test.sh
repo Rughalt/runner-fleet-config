@@ -83,6 +83,36 @@ validate_tool_caches "$TOOL" >/dev/null
 check "the broken node version is removed with its marker" test ! -e "$NODE/x64.complete"
 
 echo
+echo "== subosito Flutter cache layout =="
+
+# subosito/flutter-action caches as flutter/<channel>-<version>-<arch>/bin/flutter
+# (bin/flutter is directly under the version dir, not under <arch>/).
+SUBOSITO="$TOOL/flutter/stable-3.44.1-x64"
+mkdir -p "$SUBOSITO/bin"
+echo '#!/bin/sh' >"$SUBOSITO/bin/flutter"
+echo 'echo Flutter 3.44.1' >>"$SUBOSITO/bin/flutter"
+chmod +x "$SUBOSITO/bin/flutter"
+check_not "a healthy subosito flutter cache is kept" version_is_broken "$SUBOSITO" flutter
+
+BROKEN_FLUTTER="$TOOL/flutter/stable-3.24.0-x64"
+mkdir -p "$BROKEN_FLUTTER/bin"
+echo '#!/bin/sh' >"$BROKEN_FLUTTER/bin/flutter"
+echo 'exit 1' >>"$BROKEN_FLUTTER/bin/flutter"
+chmod +x "$BROKEN_FLUTTER/bin/flutter"
+check "a subosito flutter whose binary fails is broken" version_is_broken "$BROKEN_FLUTTER" flutter
+APPLY=1
+validate_tool_caches "$TOOL" >/dev/null
+check "the healthy subosito flutter cache survives --apply" test -x "$SUBOSITO/bin/flutter"
+check "the broken subosito flutter cache is removed" test ! -d "$BROKEN_FLUTTER"
+
+ARCH_FLUTTER="$TOOL/flutter/3.44.1"
+mkdir -p "$ARCH_FLUTTER/x64/bin"
+echo '#!/bin/sh' >"$ARCH_FLUTTER/x64/bin/flutter"
+echo 'echo Flutter 3.44.1' >>"$ARCH_FLUTTER/x64/bin/flutter"
+chmod +x "$ARCH_FLUTTER/x64/bin/flutter"
+check_not "flutter at \$ver/<arch>/bin/flutter is kept" version_is_broken "$ARCH_FLUTTER" flutter
+
+echo
 echo "== Android cache and platform-tools =="
 
 HOME_FAKE="$WORK/runner-home"
@@ -160,6 +190,49 @@ write_guest_fixer "$FIXER"
 check "the guest fixer is valid bash" bash -n "$FIXER"
 check "the guest fixer defaults repairs off while a worker is active" \
   grep -q 'Runner.Worker' "$FIXER"
+check "tool_check wraps binaries in timeout 20" grep -q 'timeout 20' "$FIXER"
+check "potato local repair does not install daily cleanup" \
+  bash -c '! grep -q install_daily_cleanup_local "$1"' _ "$SCRIPT_DIR/fix-runner-tools.sh"
+
+echo
+echo "== runner env drop-in =="
+
+SYSROOT="$WORK/systemd"
+CACHE_DIR="$WORK/dry-hostedtoolcache"
+export FIX_SYSTEMD_ROOT="$SYSROOT"
+export FIX_TOOL_CACHE="$CACHE_DIR"
+export FIX_FLUTTER_ROOT="$WORK/opt-flutter"
+export FIX_ANDROID_SDK_ROOT="$WORK/opt-android-sdk"
+export FIX_JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+mkdir -p "$FIX_FLUTTER_ROOT/bin" "$FIX_ANDROID_SDK_ROOT/cmdline-tools/latest/bin"
+SERVICE="actions.runner.Dragonshorn-Studios.selee-trotter-01.service"
+
+APPLY=0
+DROPIN_DRY="$(write_runner_env_dropin "$SERVICE")"
+check "dry-run reports the drop-in" grep -q 'dry-run: would write runner env drop-in' <<<"$DROPIN_DRY"
+check "dry-run does not create hostedtoolcache" test ! -e "$CACHE_DIR"
+check "dry-run does not write the drop-in file" \
+  test ! -e "$SYSROOT/${SERVICE}.d/tool-cache.conf"
+
+APPLY=1
+DROPIN_OUT="$(write_runner_env_dropin "$SERVICE")"
+CONF="$SYSROOT/${SERVICE}.d/tool-cache.conf"
+check "apply creates hostedtoolcache" test -d "$CACHE_DIR"
+check "apply writes the drop-in file" test -f "$CONF"
+check "drop-in sets RUNNER_TOOL_CACHE" grep -q "RUNNER_TOOL_CACHE=$CACHE_DIR" "$CONF"
+check "drop-in sets JAVA_HOME" grep -q 'JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64' "$CONF"
+check "drop-in sets ANDROID_HOME" grep -q "ANDROID_HOME=$FIX_ANDROID_SDK_ROOT" "$CONF"
+check "drop-in sets ANDROID_SDK_ROOT" grep -q "ANDROID_SDK_ROOT=$FIX_ANDROID_SDK_ROOT" "$CONF"
+check "drop-in puts Flutter on PATH" grep -q "$FIX_FLUTTER_ROOT/bin" "$CONF"
+check "apply prints a restart hint" grep -q 'restart the runner to apply' <<<"$DROPIN_OUT"
+check "provisioners use the shared drop-in helper" \
+  grep -q 'write_apply_runner_env_script' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "potato uses the shared drop-in helper" \
+  grep -q 'write_apply_runner_env_script' "$SCRIPT_DIR/provision-potato-runner.sh"
+
+SCRIPT="$WORK/apply-runner-env"
+write_apply_runner_env_script "$SCRIPT"
+check "the apply-runner-env script is valid bash" bash -n "$SCRIPT"
 
 echo
 printf 'passed: %s   failed: %s\n' "$PASSED" "$FAILED"

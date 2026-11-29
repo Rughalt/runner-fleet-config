@@ -115,50 +115,51 @@ pkg_kind() {
   esac
 }
 
+tool_bin_name() {
+  case "$1" in
+    java) printf 'java\n' ;;
+    node) printf 'node\n' ;;
+    go) printf 'go\n' ;;
+    flutter) printf 'flutter\n' ;;
+    *) printf '\n' ;;
+  esac
+}
+
 tool_check() {
   local kind="$1" bin="$2"
   case "$kind" in
-    java) "$bin" -version ;;
-    node) "$bin" --version ;;
-    go) "$bin" version ;;
-    flutter) "$bin" --version ;;
+    java) timeout 20 "$bin" -version ;;
+    node) timeout 20 "$bin" --version ;;
+    go) timeout 20 "$bin" version ;;
+    flutter) timeout 20 "$bin" --version ;;
     *) return 1 ;;
   esac
 }
 
-# Remove a broken version directory together with every .complete marker that
-# belongs to it. Callers pass the version directory (`<name>/<version>`).
+# Remove a broken version directory together with every .complete/.completed
+# marker that belongs to it. Callers pass the version directory.
 remove_broken_version() {
   local ver="$1" marker
   plan_rm "$ver" || return 1
-  for marker in "$ver"/*.complete "${ver}.complete"; do
+  for marker in "$ver"/*.complete "$ver"/*.completed "${ver}.complete" "${ver}.completed"; do
     [[ -e "$marker" ]] || continue
     plan_rm "$marker" || true
   done
 }
 
 # Validate one version directory. Returns 0 when the tree should be removed.
+# Binaries are found at $ver/bin/<tool> (subosito/flutter-action) and
+# $ver/<arch>/bin/<tool> (setup-java / setup-node).
 version_is_broken() {
-  local ver="$1" kind="$2" arch bin found=0 broken=0 marker
-  local -a bins=()
-  case "$kind" in
-    java) bins=(bin/java) ;;
-    node) bins=(bin/node) ;;
-    go) bins=(bin/go) ;;
-    flutter) bins=(bin/flutter flutter/bin/flutter) ;;
-    *) return 1 ;;
-  esac
-  for arch in "$ver"/*; do
-    [[ -d "$arch" ]] || continue
-    for rel in "${bins[@]}"; do
-      bin="$arch/$rel"
-      [[ -e "$bin" ]] || continue
-      found=1
-      if ! tool_check "$kind" "$bin" >/dev/null 2>&1; then
-        broken=1
-      fi
-    done
-  done
+  local ver="$1" kind="$2" bin name found=0 broken=0 marker arch
+  name="$(tool_bin_name "$kind")"
+  [[ -n "$name" ]] || return 1
+  while IFS= read -r -d '' bin; do
+    found=1
+    if ! tool_check "$kind" "$bin" >/dev/null 2>&1; then
+      broken=1
+    fi
+  done < <(find "$ver" -mindepth 2 -maxdepth 3 -type f -path "*/bin/${name}" -print0 2>/dev/null)
   for marker in "$ver"/*.complete; do
     [[ -e "$marker" ]] || continue
     arch="${marker%.complete}"
@@ -305,21 +306,58 @@ report_host_drift() {
   fi
 }
 
-ensure_tool_cache_dropin() {
+# Write the runner systemd drop-in: RUNNER_TOOL_CACHE, and on a flutter
+# host also JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT / PATH. systemd
+# does not read /etc/profile.d. Tests may override paths via FIX_*.
+write_runner_env_dropin() {
   local service="${1:-}"
-  install -d -o runner -g runner -m 0755 /opt/hostedtoolcache 2>/dev/null \
-    || install -d -m 0755 /opt/hostedtoolcache
+  local systemd_root="${FIX_SYSTEMD_ROOT:-/etc/systemd/system}"
+  local cache_dir="${FIX_TOOL_CACHE:-/opt/hostedtoolcache}"
+  local flutter_dir="${FIX_FLUTTER_ROOT:-/opt/flutter}"
+  local sdk_dir="${FIX_ANDROID_SDK_ROOT:-/opt/android-sdk}"
+  local java_home="${FIX_JAVA_HOME:-}" conf extra_path=""
   [[ -n "$service" ]] || service="$(cat /opt/actions-runner/.service 2>/dev/null || true)"
   [[ -n "$service" ]] || return 0
-  if [[ "${APPLY:-0}" == 1 ]]; then
-    install -d -m 0755 "/etc/systemd/system/${service}.d"
-    printf '[Service]\nEnvironment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache\n' \
-      >"/etc/systemd/system/${service}.d/tool-cache.conf"
-    systemctl daemon-reload
-    printf 'wrote systemd drop-in for RUNNER_TOOL_CACHE=/opt/hostedtoolcache\n'
-  else
-    printf 'dry-run: would write RUNNER_TOOL_CACHE drop-in for %s\n' "$service"
+  if [[ -z "$java_home" ]]; then
+    if [[ -x /usr/lib/jvm/java-17-openjdk-amd64/bin/java ]]; then
+      java_home=/usr/lib/jvm/java-17-openjdk-amd64
+    elif [[ -x /usr/lib/jvm/java-17-openjdk-arm64/bin/java ]]; then
+      java_home=/usr/lib/jvm/java-17-openjdk-arm64
+    fi
   fi
+  if [[ -d "$flutter_dir" ]]; then
+    extra_path+="${flutter_dir}/bin:"
+  fi
+  if [[ -d "$sdk_dir" ]]; then
+    extra_path+="${sdk_dir}/cmdline-tools/latest/bin:${sdk_dir}/platform-tools:"
+  fi
+  if [[ "${APPLY:-0}" != 1 ]]; then
+    printf 'dry-run: would write runner env drop-in for %s\n' "$service"
+    return 0
+  fi
+  install -d -o runner -g runner -m 0755 "$cache_dir" 2>/dev/null \
+    || install -d -m 0755 "$cache_dir"
+  install -d -m 0755 "${systemd_root}/${service}.d"
+  conf="${systemd_root}/${service}.d/tool-cache.conf"
+  {
+    printf '[Service]\n'
+    printf 'Environment=RUNNER_TOOL_CACHE=%s\n' "$cache_dir"
+    if [[ -n "$java_home" ]]; then
+      printf 'Environment=JAVA_HOME=%s\n' "$java_home"
+    fi
+    if [[ -d "$sdk_dir" ]]; then
+      printf 'Environment=ANDROID_HOME=%s\n' "$sdk_dir"
+      printf 'Environment=ANDROID_SDK_ROOT=%s\n' "$sdk_dir"
+    fi
+    if [[ -n "$extra_path" ]]; then
+      printf 'Environment=PATH=%s/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n' "$extra_path"
+    fi
+  } >"$conf"
+  if [[ -z "${FIX_SYSTEMD_ROOT:-}" ]]; then
+    systemctl daemon-reload
+  fi
+  printf 'wrote systemd drop-in %s\n' "$conf"
+  printf 'restart the runner to apply the drop-in (daemon-reload does not restart a running service)\n'
 }
 
 run_fix_on_host() {
@@ -328,13 +366,28 @@ run_fix_on_host() {
   clear_android_bits
   report_postgres
   report_host_drift
-  ensure_tool_cache_dropin
+  write_runner_env_dropin
 }
 HELPERS
 }
 
 # shellcheck source=/dev/null
 source <(write_fix_helpers)
+
+# Self-contained script that applies the runner env drop-in. Provisioners
+# push this into a guest (or run it on the potato) so there is one helper
+# body rather than a copy per call site.
+write_apply_runner_env_script() {
+  local dest="$1"
+  {
+    printf '#!/usr/bin/env bash\nset -Eeuo pipefail\nAPPLY=1\n'
+    write_fix_helpers
+    cat <<'TAIL'
+write_runner_env_dropin "${1:-}"
+TAIL
+  } >"$dest"
+  chmod 0700 "$dest"
+}
 
 write_guest_fixer() {
   local destination="$1"
@@ -406,20 +459,6 @@ install_daily_cleanup_on_vm() {
   rm -f -- "$tmp"
 }
 
-install_daily_cleanup_local() {
-  local tmp
-  tmp="$(mktemp -t runner-daily-cleanup.XXXXXXXX)"
-  bash -c '
-    set -Eeuo pipefail
-    # shellcheck source=/dev/null
-    source "$1"
-    write_daily_cleanup_script "$2"
-  ' bash "$SCRIPT_DIR/cleanup-runner-disks.sh" "$tmp"
-  install -o root -g root -m 0755 "$tmp" /usr/local/sbin/runner-daily-cleanup
-  rm -f -- "$tmp"
-  log "Installed corrected /usr/local/sbin/runner-daily-cleanup on the potato host"
-}
-
 fix_vm() {
   local vm="$1" state fixer stream
   assert_owned_runner_vm "$vm"
@@ -476,11 +515,6 @@ fix_local() {
     APPLY=0
   fi
   run_fix_on_host
-  if [[ "$APPLY" == 1 ]]; then
-    install_daily_cleanup_local
-  else
-    log "dry-run: would install corrected /usr/local/sbin/runner-daily-cleanup locally"
-  fi
 }
 
 main() {

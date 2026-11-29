@@ -135,19 +135,31 @@ On each target it:
 
 - checks free disk on `/`
 - validates cached JDKs with `bin/java -version` (and Node / Go / Flutter trees
-  the same way), and with `--apply` removes a broken **version directory
-  together with its `.complete` markers**
+  the same way, including subosito/flutter-action's
+  `flutter/<channel>-<version>-<arch>/bin/flutter` layout), and with `--apply`
+  removes a broken **version directory together with its `.complete` /
+  `.completed` markers**
 - clears the Android SDK download cache and half-installed or broken
   `platform-tools` (`adb version`)
 - reports stray host Postgres clusters (`pg_lsclusters`, `ss -ltnp`) and never
   configures, starts, or stops them
 - reports host drift (apparmor sysctl, dummy addresses, a `sumomo` user, PHP
   alternatives, containers older than ~24h)
-- with `--apply`, installs the corrected `/usr/local/sbin/runner-daily-cleanup`
-  (existing clones keep the old golden-image copy until this runs or they are
-  rebuilt) and writes a systemd drop-in for `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`
+- with `--apply` on Incus VMs, installs the corrected
+  `/usr/local/sbin/runner-daily-cleanup` (existing clones keep the old
+  golden-image copy until this runs or they are rebuilt)
+- writes a systemd drop-in for `RUNNER_TOOL_CACHE=/opt/hostedtoolcache` and, on
+  a flutter host, `JAVA_HOME` / `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `PATH`.
+  Those variables live in `/etc/profile.d` as well, which the systemd runner
+  service never reads. `daemon-reload` does not restart a running service;
+  restart the runner to apply the drop-in.
 
 An active `Runner.Worker` turns the visit into a report-only run.
+
+Existing flutter-class runners that were cloned from an older golden image get
+the host JDK / Android / Flutter toolchain only after that class's golden image
+is rebuilt. The drop-in can be pushed onto a live clone; the toolchain itself
+cannot.
 
 ## On-demand disk cleanup
 
@@ -347,8 +359,10 @@ disk accounting calls are not needed.
 - `seele-base`, an Ubuntu 24.04 VM with Docker, build tools, `sudo`, and a `runner`
   user that has passwordless sudo and Docker access. Host Postgres is never
   installed. The flutter class golden image also carries JDK 17, Android SDK
-  pieces, and Flutter. The golden VM also carries persistent guest swap, a
-  daily cleanup timer, and `/opt/hostedtoolcache`, so every clone inherits them.
+  pieces, and Flutter. Existing flutter runners cloned before that class's
+  golden image was rebuilt do not pick up the host toolchain until a rebuild.
+  The golden VM also carries persistent guest swap, a daily cleanup timer, and
+  `/opt/hostedtoolcache`, so every clone inherits them.
 - The stopped snapshot `seele-base/golden-v1`.
 - The requested runner VMs, registered with GitHub's `Default` group or the
   selected Forgejo scope and managed by systemd.
@@ -458,7 +472,7 @@ Useful settings:
 |---|---:|---|
 | `RUNNER_COUNT` | `2` | Creates deterministic names through `selee-trotter-NN`. |
 | `RUNNER_LABELS` | `seele,selee-trotter,docker` | Extra comma-separated GitHub labels. |
-| `RUNNER_CLASS` | `general` | `general` = Docker + runner basics. `flutter` also installs JDK 17, Android SDK pieces, and Flutter. Never installs host Postgres. |
+| `RUNNER_CLASS` | `general` | `general` = Docker + runner basics. `flutter` also installs JDK 17, Android SDK pieces, and Flutter into that class's golden image. Existing flutter clones get the host toolchain only after a golden rebuild. Never installs host Postgres. |
 | `VM_CPUS` / `VM_MEMORY` / `VM_DISK` | `2` / `1536MiB` / `15GiB` | Per-VM limits. |
 | `HOST_SWAP_SIZE` | `2G` | Creates `/swapfile` only when the host has no active swap. |
 | `GUEST_SWAP_SIZE` | `1G` | Persistent swap baked into the golden VM and its clones. |
@@ -486,7 +500,9 @@ sudo ENV_FILE="$PWD/.env.topaz-small" ./provision-seele-runners.sh
 `RUNNER_LABELS` is applied during the first GitHub registration, so workflows
 can select only the larger workers with `runs-on: [self-hosted, flutter]`.
 `RUNNER_CLASS=flutter` is what actually installs the Android/Flutter host
-toolchain into that class's golden image; labels alone do not.
+toolchain into that class's golden image; labels alone do not. Existing
+flutter-class runners cloned from an older golden image get that host
+toolchain only after the golden image is rebuilt.
 Changing labels in the env does not silently re-register an existing runner;
 update its labels in GitHub or recreate that fleet deliberately. Each VM stores
 its fleet prefix as an ownership marker. `--cleanup` with one env file removes

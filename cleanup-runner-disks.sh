@@ -208,15 +208,11 @@ clean_temp() {
 
 # Recency of one cached tool/action version. Nested archive mtimes are
 # ignored: extracted JDKs keep the timestamps from the original tarball, so
-# walking the tree would make every install look unused. Prefer an explicit
-# .last-used stamp, then a sibling .complete marker, then the version
-# directory's own mtime (updated when the marker is created).
+# walking the tree would make every install look unused. Prefer a sibling
+# .complete marker, then the version directory's own mtime (updated when the
+# marker is created).
 cache_version_recency() {
   local dir="$1" newest=0 ts f
-  if [[ -f "$dir/.last-used" ]]; then
-    stat -c %Y "$dir/.last-used" 2>/dev/null || printf '0\n'
-    return 0
-  fi
   while IFS= read -r -d '' f; do
     ts="$(stat -c %Y "$f" 2>/dev/null || echo 0)"
     [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
@@ -246,7 +242,7 @@ cache_version_is_stale() {
 remove_cache_version() {
   local dir="$1"
   rm -rf -- "$dir"
-  rm -f -- "${dir}.complete"
+  rm -f -- "${dir}.complete" "${dir}.completed"
 }
 
 # Drop downloaded action and runner-tool versions that have not been used for
