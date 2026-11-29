@@ -383,26 +383,43 @@ logged (`.env` and Forgejo config are merged without dumping their contents).
 
 When the Incus pool fills the host disk, runner VMs land in `STOPPED` or
 `ERROR` and `cleanup-runner-disks.sh` will not start them. `rescue-runner-disks.sh`
-attaches the VM root disk on the host, mounts the guest filesystem, and deletes
-only allowlisted disposable data — without booting the guest first.
+attaches the VM root disk on the host, runs `e2fsck -fy` on the ext4 rootfs,
+mounts the guest filesystem, and deletes only allowlisted disposable data —
+without booting the guest first.
 
 This automates the manual recovery that used to be Incus surgery: force-stop an
-ERROR VM, attach its qcow2/raw/LVM disk (`qemu-nbd` or `losetup`), mount the
-guest root, remove runner `_work` / `_diag` / tool-cache leftovers / apt
-archives / old journals, `fstrim` so the sparse pool file can give space back
-to the host, then detach. Runner registration files (`.runner`, `.credentials*`)
-and Docker volumes are never touched. Docker overlay/buildkit is skipped as
-unsafe offline; prune it with the live cleaner after the VM is bootable.
+ERROR VM, attach its qcow2/raw/LVM disk (`qemu-nbd` or `losetup`), repair the
+ext4 rootfs, mount the guest root, remove runner `_work` / `_diag` / tool-cache
+leftovers / apt archives / old journals, `fstrim` so the sparse pool file can
+give space back to the host, then detach. Runner registration files (`.runner`,
+`.credentials*`) and Docker volumes are never touched. Docker overlay/buildkit
+is skipped as unsafe offline; prune it with the live cleaner after the VM is
+bootable.
 
-Default is dry-run (read-only attach and mount). The host mountpoint lives on
-tmpfs (`/run`), so the script still works when `/` has near-zero free space
-(no large temp files, no volume export). If the host is already critically
-full, free a few hundred MB first so mount/nbd metadata can be allocated.
+Default is dry-run (read-only attach and mount; e2fsck is only reported). The
+host mountpoint lives on tmpfs (`/run`), so the script still works when `/`
+has near-zero free space (no large temp files, no volume export). If the host
+is already critically full, free a few hundred MB first so mount/nbd metadata
+can be allocated.
 
-Rescue attaches a STOPPED disk only. RUNNING VMs are skipped — use
+Offline `e2fsck -fy` always runs after the rootfs partition is identified and
+before any read-write mount, including in the ERROR/STOPPED flow. It is
+re-run until the filesystem is clean, capped at three passes. Exit 0 is
+clean, 1/2 means errors were corrected, 4+ after the cap aborts that VM, and
+8+ is an operational error. Rescue never fscks a mounted filesystem or a disk
+whose VM is running and healthy.
+
+Rescue attaches a STOPPED disk only. Healthy RUNNING VMs are skipped — use
 `cleanup-runner-disks.sh`. ERROR VMs are force-stopped only with `--apply`,
 and attach proceeds only after the instance is exactly STOPPED. Rescue cannot
 help if the Incus pool filesystem itself fails to mount.
+
+A RUNNING VM whose Incus agent never comes up, and whose `incus console
+--show-log` shows `RUN fsck MANUALLY` or `(initramfs)`, is stuck in the
+initramfs fsck prompt. `runner-fleet-status.sh` and `heal-runners.sh` report
+that state. Heal prints the repair command and does not run it. Rescue
+accepts that VM: `incus stop --force`, offline e2fsck, then `incus start`,
+and it waits for the agent.
 
 ```bash
 sudo ./rescue-runner-disks.sh
@@ -410,8 +427,10 @@ sudo ./rescue-runner-disks.sh --vm selee-trotter-01
 sudo ./rescue-runner-disks.sh --apply
 sudo ./rescue-runner-disks.sh --apply --vm selee-trotter-01
 sudo ./rescue-runner-disks.sh --apply --start --vm selee-trotter-01
+sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm selee-trotter-01
 ```
 
+`--fsck-only` repairs the ext4 rootfs and skips allowlisted cleanup/`fstrim`.
 `--start` boots the VM afterwards and starts its runner service. Once it is up,
 reclaim Docker space that rescue left alone:
 
@@ -484,9 +503,11 @@ section shows whether builder GC, the job-cleanup script, the GitHub
 job-completed hook, the Forgejo idle timer, `fstrim.timer`, and the daily
 cleanup timer are installed. The health
 column distinguishes the Incus VM state from actual runner health (`OK`,
-`DISK_HIGH`, `DISK_FULL`, `SERVICE_DOWN`, or `NOT_RUNNING`). The final section
+`DISK_HIGH`, `DISK_FULL`, `SERVICE_DOWN`, `NOT_RUNNING`, `INITRAMFS_FSCK`, or
+`AGENT_DOWN`). The final section
 highlights host/pool usage above 85%, runner VM disks above 80%, swap above 70%,
-stopped/error VMs, inactive runner services, and missing disk limits.
+stopped/error VMs, inactive runner services, missing disk limits, and VMs that
+are RUNNING but stuck in initramfs fsck.
 `--no-docker` provides a faster
 refresh when the Docker disk accounting calls are not needed.
 

@@ -322,6 +322,53 @@ else
   pass "attach requires exactly STOPPED"
 fi
 
+_real_stuck="$(declare -f vm_is_stuck_in_initramfs_fsck)"
+_real_incus_fn="$(declare -f incus)"
+vm_is_stuck_in_initramfs_fsck() {
+  [[ "$1" == stuck-vm ]]
+}
+vm_state() {
+  case "$1" in
+    busy-vm|idle-vm|stuck-vm) printf 'RUNNING\n' ;;
+    error-vm) printf 'ERROR\n' ;;
+    still-error) printf 'ERROR\n' ;;
+    *) printf 'STOPPED\n' ;;
+  esac
+}
+incus() {
+  printf '%s\n' "$*" >>"$INCUS_LOG"
+  case "$*" in
+    "stop stuck-vm --force") return 0 ;;
+    "stop error-vm --force") return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+APPLY=0
+STUCK_OUT="$(prepare_vm_for_attach stuck-vm 2>&1)" && STUCK_RC=0 || STUCK_RC=$?
+check_eq "dry-run does not force-stop an initramfs-fsck stuck VM" "2" "$STUCK_RC"
+check "dry-run would force-stop an initramfs-fsck stuck VM" \
+  grep -q 'would force-stop initramfs-fsck stuck VM' <<<"$STUCK_OUT"
+check "dry-run prints the fsck-only repair command for a stuck VM" \
+  grep -q -- '--apply --fsck-only --start --vm stuck-vm' <<<"$STUCK_OUT"
+
+APPLY=1
+: >"$INCUS_LOG"
+prepare_vm_for_attach stuck-vm >/dev/null && STUCK_APPLY_RC=0 || STUCK_APPLY_RC=$?
+check_eq "apply force-stop of a stuck VM succeeds" "0" "$STUCK_APPLY_RC"
+check "apply force-stops an initramfs-fsck stuck VM" \
+  grep -q 'stop stuck-vm --force' "$INCUS_LOG"
+check_eq "apply marks a stuck VM to restart after fsck" "1" "$RESTART_AFTER_FSCK"
+
+APPLY=0
+RESTART_AFTER_FSCK=0
+HEALTHY_OUT="$(prepare_vm_for_attach busy-vm 2>&1)" && HEALTHY_RC=0 || HEALTHY_RC=$?
+check_eq "a healthy running VM is still skipped" "2" "$HEALTHY_RC"
+check "a healthy running VM still points at cleanup-runner-disks.sh" \
+  grep -q 'cleanup-runner-disks.sh' <<<"$HEALTHY_OUT"
+eval "$_real_stuck"
+eval "$_real_incus_fn"
+
 echo
 echo "== detach trap on failure =="
 
@@ -530,11 +577,18 @@ check_eq "--apply is parsed" "1" "$APPLY"
 check_eq "--start is parsed" "1" "$START_AFTER"
 check_eq "--vm is parsed" "selee-trotter-01" "$TARGET_VM"
 check_eq "--vm selects single-VM mode" "vm" "$MODE"
+check_eq "a parse without --fsck-only leaves FSCK_ONLY off" "0" "$FSCK_ONLY"
+
+parse_args --fsck-only --apply --start --vm selee-trotter-01
+check_eq "--fsck-only is parsed" "1" "$FSCK_ONLY"
+check_eq "--fsck-only keeps --apply" "1" "$APPLY"
+check_eq "--fsck-only keeps --start" "1" "$START_AFTER"
 
 parse_args --dry-run
 check_eq "--dry-run clears apply" "0" "$APPLY"
 check_eq "a fresh parse clears --start" "0" "$START_AFTER"
 check_eq "a fresh parse clears --vm" "" "$TARGET_VM"
+check_eq "a fresh parse clears --fsck-only" "0" "$FSCK_ONLY"
 
 if ( parse_args --not-a-flag ) >/dev/null 2>&1; then
   fail "an unknown option is rejected"
@@ -650,6 +704,18 @@ check "stubbed e2e detach ran with the loop set" grep -q 'loop=/dev/loop99' "$E2
 check_eq "stubbed e2e cleared ATTACHED_LOOP" "" "${ATTACHED_LOOP:-}"
 check_eq "stubbed e2e cleared MOUNTPOINT" "" "${MOUNTPOINT:-}"
 check_eq "stubbed e2e kept ATTACHED_POOL from find_vm_disk" "seele-cow" "$ATTACHED_POOL"
+
+FSCK_ONLY=1
+APPLY=1
+START_AFTER=0
+CURRENT_VM=""
+rescue_vm stub-fsck-vm >/dev/null
+FSCK_MP="$(rescue_mountpoint_for stub-fsck-vm)"
+check "fsck-only stubbed e2e left guest _work" \
+  test -f "$FSCK_MP/opt/actions-runner/_work/job/checkout/file"
+check "fsck-only stubbed e2e left credentials" \
+  test -f "$FSCK_MP/opt/actions-runner/.credentials"
+FSCK_ONLY=0
 
 # Prove a subshell capture would have dropped attach state (the original bug).
 ATTACHED_LOOP=""
@@ -978,7 +1044,7 @@ run_gpt_loop_e2e() {
   unset -f _orig_mount_guest_root
 }
 
-if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1; then
+if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1 && command -v e2fsck >/dev/null 2>&1; then
   run_real_loop_e2e
   echo
   echo "== GPT UEFI+rootfs loop end-to-end =="
@@ -996,13 +1062,165 @@ if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v loset
     pass "signal e2e skipped (python3 not available)"
   fi
 else
-  pass "real loop e2e skipped (need root, losetup, mkfs.ext4); stubbed e2e still ran"
+  pass "real loop e2e skipped (need root, losetup, mkfs.ext4, e2fsck); stubbed e2e still ran"
 fi
+
+echo
+echo "== e2fsck exit codes and pass cap =="
+
+check_eq "e2fsck 0 is clean" "clean" "$(e2fsck_outcome 0)"
+check_eq "e2fsck 1 is fixed" "fixed" "$(e2fsck_outcome 1)"
+check_eq "e2fsck 2 is fixed" "fixed" "$(e2fsck_outcome 2)"
+check_eq "e2fsck 3 (1+2) is fixed" "fixed" "$(e2fsck_outcome 3)"
+check_eq "e2fsck 4 is uncorrected" "uncorrected" "$(e2fsck_outcome 4)"
+check_eq "e2fsck 5 (4+1) is uncorrected" "uncorrected" "$(e2fsck_outcome 5)"
+check_eq "e2fsck 8 is operational" "operational" "$(e2fsck_outcome 8)"
+check_eq "e2fsck 16 is operational" "operational" "$(e2fsck_outcome 16)"
+check_eq "e2fsck 32 is operational" "operational" "$(e2fsck_outcome 32)"
+check "e2fsck_outcome is used by fsck_ext_partition" \
+  grep -q 'e2fsck_outcome' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_eq "fsck pass cap is 3" "3" "$FSCK_MAX_PASSES"
+
+FSCK_LOG="$WORK/e2fsck.log"
+FSCK_SEQ=()
+FSCK_CALLS=0
+run_e2fsck() {
+  local idx rc
+  FSCK_CALLS=$((FSCK_CALLS + 1))
+  printf 'e2fsck %s\n' "$*" >>"$FSCK_LOG"
+  idx=$((FSCK_CALLS - 1))
+  rc="${FSCK_SEQ[idx]:-0}"
+  return "$rc"
+}
+_real_device_mounted="$(declare -f device_is_mounted)"
+device_is_mounted() { return 1; }
+MOUNTPOINT=""
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+FSCK_SEQ=(0)
+APPLY=1
+fsck_ext_partition /dev/fake-clean ext4 >/dev/null
+check_eq "clean fsck stops after one pass" "1" "$FSCK_CALLS"
+check "apply fsck invokes e2fsck -fy" grep -q -- '-fy /dev/fake-clean' "$FSCK_LOG"
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+FSCK_SEQ=(1 0)
+fsck_ext_partition /dev/fake-fixed ext4 >/dev/null
+check_eq "fixed then clean uses two passes" "2" "$FSCK_CALLS"
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+FSCK_SEQ=(1 1 1)
+fsck_ext_partition /dev/fake-fixed-cap ext4 >/dev/null
+check_eq "three fixed exits stop at the pass cap" "3" "$FSCK_CALLS"
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+FSCK_SEQ=(4 4 4)
+if ( fsck_ext_partition /dev/fake-uncorrected ext4 ) >/dev/null 2>&1; then
+  fail "uncorrected errors after 3 passes abort"
+else
+  pass "uncorrected errors after 3 passes abort"
+fi
+check_eq "uncorrected fsck uses three passes then aborts" "3" "$(grep -c '^e2fsck ' "$FSCK_LOG")"
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+FSCK_SEQ=(8)
+if ( fsck_ext_partition /dev/fake-ops ext4 ) >/dev/null 2>&1; then
+  fail "operational e2fsck exit aborts immediately"
+else
+  pass "operational e2fsck exit aborts immediately"
+fi
+check_eq "operational e2fsck does not retry" "1" "$(grep -c '^e2fsck ' "$FSCK_LOG")"
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+APPLY=0
+fsck_ext_partition /dev/fake-dry ext4 >/dev/null
+check_eq "dry-run fsck does not invoke e2fsck" "0" "$FSCK_CALLS"
+DRY_FSCK_OUT="$(APPLY=0 fsck_ext_partition /dev/fake-dry ext4)"
+check "dry-run fsck reports e2fsck -fy" grep -q 'would run e2fsck -fy' <<<"$DRY_FSCK_OUT"
+
+APPLY=1
+SKIP_FSCK_OUT="$(fsck_ext_partition /dev/fake-vfat vfat)"
+check "vfat is not fscked" grep -q 'Skipping e2fsck' <<<"$SKIP_FSCK_OUT"
+check_eq "vfat skip does not invoke e2fsck" "0" "$FSCK_CALLS"
+
+device_is_mounted() { return 0; }
+if ( APPLY=1 fsck_ext_partition /dev/fake-mounted ext4 ) >/dev/null 2>&1; then
+  fail "fsck refuses a mounted filesystem"
+else
+  pass "fsck refuses a mounted filesystem"
+fi
+eval "$_real_device_mounted"
+unset -f run_e2fsck
+run_e2fsck() { e2fsck "$@"; }
+
+check "mount_guest_root fscks before the rw mount" \
+  awk '/^mount_guest_root\(\)/,/^}/ {
+         if ($0 ~ /fsck_ext_partition/) f=NR
+         if ($0 ~ /mount_guest_rw/) m=NR
+       }
+       END { exit !(f && m && f<m) }' \
+    "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "select_rootfs_partition umounts before fsck" \
+  grep -q 'refusing lazy umount before fsck' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+echo
+echo "== stuck VM console detection =="
+
+SAMPLE_CONSOLE=$'rootfs: Inodes that were part of a corrupted orphan linked list found.\nrootfs: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.\nfsck exited with status code 4\nThe root filesystem on /dev/sda2 requires a manual fsck\n(initramfs)\n'
+check "sample initramfs fsck console log is detected" \
+  console_log_shows_initramfs_fsck "$SAMPLE_CONSOLE"
+check "RUN fsck MANUALLY alone is detected" \
+  console_log_shows_initramfs_fsck $'EXT4-fs error\nRUN fsck MANUALLY.\n'
+check "(initramfs) prompt alone is detected" \
+  console_log_shows_initramfs_fsck $'BusyBox v1.36.1\n(initramfs)\n'
+check_not "a healthy console log is not detected as initramfs fsck" \
+  console_log_shows_initramfs_fsck $'Booting Linux\nReached target Graphical Interface.\n'
+check_eq "repair command for selee-trotter-01" \
+  "sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm selee-trotter-01" \
+  "$(rescue_fsck_repair_cmd selee-trotter-01)"
+
+STATUS_STUCK="$(bash -c '
+  set -Eeuo pipefail
+  status_script="$1"
+  sample="$2"
+  # shellcheck source=/dev/null
+  source "$status_script"
+  if console_log_shows_initramfs_fsck "$sample"; then
+    printf "status-detects-sample\n"
+  fi
+  printf "cmd=%s\n" "$(rescue_fsck_repair_cmd selee-trotter-01)"
+' _ "$SCRIPT_DIR/runner-fleet-status.sh" "$SAMPLE_CONSOLE")"
+check "status detects the sample console log" \
+  grep -q 'status-detects-sample' <<<"$STATUS_STUCK"
+check "status prints the same repair command" \
+  grep -q 'sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm selee-trotter-01' \
+    <<<"$STATUS_STUCK"
+
+check "heal prints the fsck-only repair command" \
+  grep -q 'sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm' \
+    "$SCRIPT_DIR/heal-runners.sh"
+check "heal reads the guest console log" \
+  grep -q 'incus console --show-log' "$SCRIPT_DIR/heal-runners.sh"
+check_not "heal does not execute rescue --fsck-only unattended" \
+  grep -E 'rescue-runner-disks\.sh" --apply --fsck-only' "$SCRIPT_DIR/heal-runners.sh"
+check "status reports INITRAMFS_FSCK health" \
+  grep -q 'INITRAMFS_FSCK' "$SCRIPT_DIR/runner-fleet-status.sh"
+check "README documents --fsck-only repair of selee-trotter-01" \
+  grep -q 'sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm selee-trotter-01' \
+    "$SCRIPT_DIR/README.md"
 
 echo
 echo "== prevention wiring =="
 
 check "the guest cleaner is valid bash" bash -n "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "heal-runners.sh is valid bash" bash -n "$SCRIPT_DIR/heal-runners.sh"
+check "runner-fleet-status.sh is valid bash" bash -n "$SCRIPT_DIR/runner-fleet-status.sh"
 check "cleanup points STOPPED/ERROR VMs at rescue" \
   grep -q 'rescue-runner-disks.sh --vm' "$SCRIPT_DIR/cleanup-runner-disks.sh"
 check "the provisioner enforces MIN_HOST_FREE_GIB" \
