@@ -68,6 +68,7 @@ readonly FORGEJO_CONFIG_DIR=/etc/forgejo-runner
 readonly FORGEJO_CONFIG="$FORGEJO_CONFIG_DIR/runner-config.yml"
 readonly MANAGED_MARKER=.runner-fleet-managed
 readonly LOCK_FILE=/run/lock/runner-fleet-potato.lock
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODE=install
 TEMP_DIR=""
 
@@ -360,6 +361,19 @@ assert_state_matches() {
     || die "This host already manages '$old_name' ($old_provider). Use its matching .env with --cleanup first."
 }
 
+apply_runner_env_dropin() {
+  local service="${1:-}" script
+  [[ -n "$TEMP_DIR" ]] || die "apply_runner_env_dropin requires TEMP_DIR."
+  script="$TEMP_DIR/apply-runner-env"
+  bash -c '
+    set -Eeuo pipefail
+    # shellcheck source=/dev/null
+    source "$1"
+    write_apply_runner_env_script "$2"
+  ' bash "$SCRIPT_DIR/fix-runner-tools.sh" "$script"
+  env RUNNER_USER="$RUNNER_USER" FIX_CACHE_OWNER="$RUNNER_USER" "$script" "$service"
+}
+
 install_github_runner() {
   [[ -n "${GH_TOKEN:-}" ]] || die "GH_TOKEN is required."
   [[ "$ORG" =~ ^[A-Za-z0-9_.-]+$ ]] || die "ORG is required and invalid."
@@ -378,6 +392,8 @@ install_github_runner() {
       (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER")
       service="$(cat "$GITHUB_DIR/.service")"
     fi
+    install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
+    apply_runner_env_dropin "$service"
     systemctl enable --now "$service"
     write_state
     log "🐈 $RUNNER_NAME is already configured; no duplicate registration was created."
@@ -423,8 +439,11 @@ install_github_runner() {
   [[ "$replace" != 1 ]] || args+=(--replace)
   (cd "$GITHUB_DIR" && runuser -u "$RUNNER_USER" -- ./config.sh "${args[@]}")
   token=""
-  (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER" && ./svc.sh start)
+  (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER")
   service="$(cat "$GITHUB_DIR/.service")"
+  install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
+  apply_runner_env_dropin "$service"
+  (cd "$GITHUB_DIR" && ./svc.sh start)
   systemctl is-active --quiet "$service" || die "GitHub runner service failed to start."
   write_state
   log "🐈✨ $RUNNER_NAME joined GitHub organization $ORG / $RUNNER_GROUP."
@@ -612,9 +631,11 @@ main() {
   esac
   TEMP_DIR="$(mktemp -d -t potato-runner.XXXXXXXX)"; chmod 700 "$TEMP_DIR"
   preflight
+  # Runner basics only. Never install postgresql: CI services run in containers.
   host_apt ca-certificates curl git gnupg jq sudo tar gzip
   ensure_optional_swap
   ensure_runner_user
+  install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
   choose_available_cakecat_name
   assert_state_matches
   if [[ "$RUNNER_PROVIDER" == github ]]; then

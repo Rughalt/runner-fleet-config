@@ -137,6 +137,76 @@ check "an unused tool version is pruned" test ! -d "$CACHE_ROOT/_tool/runner-1/v
 check "the newest tool version is kept" test -d "$CACHE_ROOT/_tool/runner-1/v2"
 
 echo
+echo "== nested tool trees are not gutted =="
+
+# Reproduction from issue #2: a JDK-like layout whose archive mtimes are old,
+# plus a slightly newer nested subdirectory. The old pruner treated bin/lib
+# as versions and deleted them while leaving x64.complete in place.
+JDK_ROOT="$WORK/jdk/_tool"
+JDK_VER="$JDK_ROOT/Java_Temurin-Hotspot_jdk/17.0.20-101"
+mkdir -p "$JDK_VER/x64"/{bin,lib/server,lib/security,conf,include}
+for d in bin lib/server lib/security conf include; do
+  echo x >"$JDK_VER/x64/$d/f"
+done
+touch "$JDK_VER/x64.complete"
+find "$JDK_ROOT" -exec touch -d '2026-07-01' {} +
+touch -d '2026-07-02' "$JDK_VER/x64/lib/server"
+
+clean_cache_versions "$JDK_ROOT" 30 0
+
+check "the JDK version directory is kept" test -d "$JDK_VER/x64"
+check "JDK bin/ survives pruning" test -f "$JDK_VER/x64/bin/f"
+check "JDK conf/ survives pruning" test -f "$JDK_VER/x64/conf/f"
+check "JDK include/ survives pruning" test -f "$JDK_VER/x64/include/f"
+check "JDK lib/security survives pruning" test -f "$JDK_VER/x64/lib/security/f"
+check "the .complete marker stays with its tree" test -f "$JDK_VER/x64.complete"
+
+ACT_ROOT="$WORK/actions/_actions"
+ACT_REF="$ACT_ROOT/actions/checkout/v4"
+mkdir -p "$ACT_REF/dist/nested"
+echo y >"$ACT_REF/dist/nested/index.js"
+echo y >"$ACT_REF/action.yml"
+find "$ACT_ROOT" -exec touch -d '2026-07-01' {} +
+touch -d '2026-07-02' "$ACT_REF/dist/nested"
+
+clean_cache_versions "$ACT_ROOT" 30 0
+
+check "the action ref directory is kept" test -d "$ACT_REF"
+check "action dist/ survives pruning" test -f "$ACT_REF/dist/nested/index.js"
+check "action.yml survives pruning" test -f "$ACT_REF/action.yml"
+
+TWO_ROOT="$WORK/two/_tool"
+mkdir -p "$TWO_ROOT/node/18.20.0/x64/bin" "$TWO_ROOT/node/20.11.1/x64/bin"
+echo old >"$TWO_ROOT/node/18.20.0/x64/bin/node"
+echo new >"$TWO_ROOT/node/20.11.1/x64/bin/node"
+touch "$TWO_ROOT/node/18.20.0/x64.complete" "$TWO_ROOT/node/20.11.1/x64.complete"
+age_days 60 "$TWO_ROOT/node/18.20.0" "$TWO_ROOT/node/18.20.0/x64.complete" \
+  "$TWO_ROOT/node/18.20.0/x64/bin/node"
+touch "$TWO_ROOT/node/20.11.1/x64.complete"
+
+clean_cache_versions "$TWO_ROOT" 30 0
+
+check "the stale node version directory is pruned" test ! -d "$TWO_ROOT/node/18.20.0"
+check "the stale node complete marker is pruned with its tree" \
+  test ! -e "$TWO_ROOT/node/18.20.0/x64.complete"
+check "the newest node version is kept" test -f "$TWO_ROOT/node/20.11.1/x64/bin/node"
+check "the newest node complete marker remains" test -f "$TWO_ROOT/node/20.11.1/x64.complete"
+
+echo
+echo "== .completed markers and recency =="
+
+COMPLETED_DIR="$WORK/completed/_actions/actions/checkout/v3"
+mkdir -p "$COMPLETED_DIR"
+echo x >"$COMPLETED_DIR/action.yml"
+touch "${COMPLETED_DIR}.complete" "${COMPLETED_DIR}.completed"
+remove_cache_version "$COMPLETED_DIR"
+check "remove_cache_version deletes the version directory" test ! -d "$COMPLETED_DIR"
+check "remove_cache_version deletes a sibling .complete marker" test ! -e "${COMPLETED_DIR}.complete"
+check "remove_cache_version deletes a sibling .completed marker" test ! -e "${COMPLETED_DIR}.completed"
+check "cache_version_recency does not use .last-used" \
+  bash -c '! grep -q last-used "$1"' _ "$SCRIPT_DIR/cleanup-runner-disks.sh"
+
+echo
 echo "== runner diagnostic logs =="
 
 DIAG_ROOT="$WORK/diag"
@@ -164,6 +234,28 @@ check "the guest cleaner takes the work and diagnostics directories" \
   grep -q 'work_dir="\$3"' "$CLEANER"
 check "the guest cleaner never deletes a directory through find -delete" \
   bash -c "! grep -E 'find .*-delete' '$CLEANER' | grep -qv -- '-type'"
+check "the guest cleaner prunes /opt/hostedtoolcache" \
+  grep -q '/opt/hostedtoolcache' "$CLEANER"
+check "cache pruning uses a fixed package depth" \
+  grep -q 'pkg_depth' "$CLEANER"
+DAILY="$WORK/runner-daily-cleanup"
+write_daily_cleanup_script "$DAILY"
+check "the daily cleanup script is valid bash" bash -n "$DAILY"
+check "the daily cleanup prunes hostedtoolcache" grep -q '/opt/hostedtoolcache' "$DAILY"
+check "the daily cleanup does not walk every nested directory as a version" \
+  bash -c "! grep -q 'find \"\$base\" -depth -mindepth 1 -type d' '$DAILY'"
+check "the daily cleanup uses a fixed package depth" grep -q 'pkg_depth=2' "$DAILY"
+check "the daily cleanup does not use .last-used" \
+  bash -c '! grep -q last-used "$1"' _ "$DAILY"
+check "the golden-image bootstrap installs the generated daily cleanup" \
+  grep -q 'write_daily_cleanup_script' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "the golden-image bootstrap does not embed its own cleanup helpers" \
+  bash -c '! grep -q cache_version_recency "$1"' _ "$SCRIPT_DIR/provision-seele-runners.sh"
+check "commandlinetools zip is sha256-verified before unzip" \
+  grep -q '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' \
+    "$SCRIPT_DIR/provision-seele-runners.sh"
+check "golden-image packages omit postgresql" \
+  bash -c "! grep -A3 '^packages=(' '$SCRIPT_DIR/provision-seele-runners.sh' | grep -q postgresql"
 
 echo
 echo "== analyzer output =="

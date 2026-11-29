@@ -33,7 +33,7 @@ load_local_env() {
       MIN_HOST_RAM_MIB|MIN_HOST_DISK_GIB|FORGEJO_URL|FORGEJO_TOKEN|FORGEJO_API_TOKEN|\
       FORGEJO_RUNNER_VERSION|FORGEJO_RUNNER_COUNT|FORGEJO_RUNNER_PREFIX|FORGEJO_SCOPE|\
       FORGEJO_LABELS|RUNNER_PROVIDER|HOST_SWAP_SIZE|GUEST_SWAP_SIZE|DAILY_CLEANUP|\
-      DAILY_CLEANUP_VOLUMES)
+      DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION)
         if [[ ! -v "$key" ]]; then
           printf -v "$key" '%s' "$value"
           export "$key"
@@ -73,6 +73,8 @@ HOST_SWAP_SIZE="${HOST_SWAP_SIZE:-2G}"
 GUEST_SWAP_SIZE="${GUEST_SWAP_SIZE:-1G}"
 DAILY_CLEANUP="${DAILY_CLEANUP:-1}"
 DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}"
+RUNNER_CLASS="${RUNNER_CLASS:-general}"
+FLUTTER_VERSION="${FLUTTER_VERSION:-3.44.1}"
 RUNNER_VERSION="${RUNNER_VERSION:-latest}"
 RUNNER_LABELS="${RUNNER_LABELS:-seele,selee-trotter,docker}"
 FORGEJO_URL="${FORGEJO_URL:-}"
@@ -88,6 +90,7 @@ MIN_HOST_RAM_MIB="${MIN_HOST_RAM_MIB:-7168}"
 MIN_HOST_DISK_GIB="${MIN_HOST_DISK_GIB:-30}"
 
 readonly SCRIPT_NAME="${0##*/}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMP_DIR=""
 POOL_CREATED_BY_SCRIPT=0
 NETWORK_CREATED_BY_SCRIPT=0
@@ -133,6 +136,8 @@ Common settings:
   DAILY_CLEANUP=1          Daily Docker/cache cleanup timer inside runner VMs.
   DAILY_CLEANUP_VOLUMES=1  Also prune unused Docker volumes in that timer. Off by
                           default: an unattached volume can still hold real data.
+  RUNNER_CLASS=general     Host tools: Docker + runner basics. `flutter` also
+                          installs JDK 17, Android SDK pieces, and Flutter.
   INCUS_STORAGE_POOL=name  Reuse an existing Incus btrfs/lvm/zfs pool.
   POOL_SIZE_GIB=40         Size for a new safe loop-backed pool.
   RUNNER_VERSION=latest    Or pin, for example 2.328.0 (without "v").
@@ -172,6 +177,11 @@ esac
 [[ "$GUEST_SWAP_SIZE" =~ ^(0|[1-9][0-9]*[MG])$ ]] || die "GUEST_SWAP_SIZE must be 0 or look like 1G/1024M."
 [[ "$DAILY_CLEANUP" =~ ^[01]$ ]] || die "DAILY_CLEANUP must be 0 or 1."
 [[ "$DAILY_CLEANUP_VOLUMES" =~ ^[01]$ ]] || die "DAILY_CLEANUP_VOLUMES must be 0 or 1."
+[[ "$RUNNER_CLASS" =~ ^(general|flutter)$ ]] || die "RUNNER_CLASS must be general or flutter."
+[[ "$FLUTTER_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || die "FLUTTER_VERSION looks invalid."
+if [[ "$RUNNER_LABELS" == *flutter* && "$RUNNER_CLASS" != flutter ]]; then
+  warn "RUNNER_LABELS includes flutter but RUNNER_CLASS=$RUNNER_CLASS; JDK/Android/Flutter will not be installed on the host."
+fi
 if [[ "$RUNNER_PROVIDER" == forgejo ]]; then
   FORGEJO_URL="${FORGEJO_URL%/}"
   [[ "$FORGEJO_URL" =~ ^https://([^/:]+)(:([0-9]+))?$ ]] \
@@ -797,6 +807,19 @@ wait_for_vm() {
   log "✅ Network path from '$vm' is ready."
 }
 
+# Generate a guest script from a sibling helper (write_daily_cleanup_script /
+# write_apply_runner_env_script) so the golden image cannot drift from the
+# on-demand copy.
+write_generated_guest_script() {
+  local source_script="$1" writer="$2" dest="$3"
+  bash -c '
+    set -Eeuo pipefail
+    # shellcheck source=/dev/null
+    source "$1"
+    "$2" "$3"
+  ' bash "$source_script" "$writer" "$dest"
+}
+
 write_base_bootstrap() {
   cat >"$TEMP_DIR/base-bootstrap.sh" <<'GUEST'
 #!/usr/bin/env bash
@@ -820,8 +843,13 @@ if ! apt_run "$force4" update; then
   force4=1
 fi
 
+# Host Postgres is never installed. CI must run Postgres as a per-job
+# container (`services:` / `docker run`) on loopback and a non-default port.
 packages=(build-essential ca-certificates cloud-guest-utils curl docker.io docker-compose-v2 git jq libicu-dev libkrb5-3 libssl-dev
           pkg-config rsync sudo tar unzip xz-utils zip zlib1g)
+if [[ "${RUNNER_CLASS:-general}" == flutter ]]; then
+  packages+=(openjdk-17-jdk-headless)
+fi
 if ! apt_run "$force4" install -y --no-install-recommends "${packages[@]}"; then
   [[ "${APT_FORCE_IPV4:-auto}" != 0 ]] || exit 1
   echo "apt install failed; retrying with Acquire::ForceIPv4=true" >&2
@@ -838,6 +866,69 @@ printf 'runner ALL=(ALL) NOPASSWD:ALL\n' >/etc/sudoers.d/90-runner
 visudo -cf /etc/sudoers.d/90-runner
 systemctl enable --now docker
 install -d -o runner -g runner -m 0755 /opt/actions-runner
+install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
+
+install_flutter_android_toolchain() {
+  local sdk=/opt/android-sdk flutter_dir=/opt/flutter tmp zip java_home sdkmanager
+  case "$(dpkg --print-architecture)" in
+    amd64) java_home=/usr/lib/jvm/java-17-openjdk-amd64 ;;
+    arm64) java_home=/usr/lib/jvm/java-17-openjdk-arm64 ;;
+    *) echo "Unsupported guest architecture for the flutter class" >&2; exit 1 ;;
+  esac
+  [[ -x "$java_home/bin/java" ]] || { echo "openjdk 17 is missing at $java_home" >&2; exit 1; }
+  install -d -o runner -g runner -m 0755 "$sdk" "$flutter_dir"
+  if [[ ! -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]]; then
+    tmp="$(mktemp -d)"
+    zip="$tmp/cmdline-tools.zip"
+    curl -fL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 300 \
+      'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip' \
+      -o "$zip"
+    printf '%s  %s\n' '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' "$zip" \
+      | sha256sum -c -
+    unzip -q "$zip" -d "$tmp"
+    install -d -o runner -g runner -m 0755 "$sdk/cmdline-tools/latest"
+    cp -a "$tmp/cmdline-tools/." "$sdk/cmdline-tools/latest/"
+    rm -rf -- "$tmp"
+    chown -R runner:runner "$sdk"
+  fi
+  sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+  yes | runuser -u runner -- env JAVA_HOME="$java_home" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+    "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null || true
+  runuser -u runner -- env JAVA_HOME="$java_home" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+    "$sdkmanager" --sdk_root="$sdk" --install \
+    'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
+  if [[ ! -x "$flutter_dir/bin/flutter" ]]; then
+    rm -rf -- "$flutter_dir"
+    git clone --depth 1 --branch "${FLUTTER_VERSION:-3.44.1}" \
+      https://github.com/flutter/flutter.git "$flutter_dir"
+    chown -R runner:runner "$flutter_dir"
+    ver="${FLUTTER_VERSION:-3.44.1}"
+    remote="$(git ls-remote https://github.com/flutter/flutter.git \
+      "refs/tags/${ver}^{}" "refs/tags/${ver}" "refs/heads/${ver}" || true)"
+    expected="$(awk '/\^\{\}/ {print $1; exit}' <<<"$remote")"
+    [[ -n "$expected" ]] || expected="$(awk 'NF {print $1; exit}' <<<"$remote")"
+    actual="$(git -C "$flutter_dir" rev-parse HEAD)"
+    if [[ -z "$expected" ]]; then
+      echo "warning: git ls-remote returned nothing for Flutter ${ver}; skipping HEAD check" >&2
+    elif [[ "$actual" != "$expected" ]]; then
+      echo "Flutter HEAD $actual does not match ${ver} ($expected)" >&2
+      exit 1
+    fi
+  fi
+  runuser -u runner -- env ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+    "$flutter_dir/bin/flutter" config --no-analytics --android-sdk "$sdk"
+  cat >/etc/profile.d/runner-flutter.sh <<PATHS
+export JAVA_HOME="\${JAVA_HOME:-$java_home}"
+export ANDROID_HOME=/opt/android-sdk
+export ANDROID_SDK_ROOT=/opt/android-sdk
+export PATH="/opt/flutter/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:\$PATH"
+PATHS
+  chmod 0644 /etc/profile.d/runner-flutter.sh
+}
+
+if [[ "${RUNNER_CLASS:-general}" == flutter ]]; then
+  install_flutter_android_toolchain
+fi
 
 if [[ "${GUEST_SWAP_SIZE:-1G}" != 0 ]]; then
   swapfile=/swapfile
@@ -856,124 +947,12 @@ if [[ "${GUEST_SWAP_SIZE:-1G}" != 0 ]]; then
 fi
 
 if [[ "${DAILY_CLEANUP:-1}" == 1 ]]; then
-  cat >/usr/local/sbin/runner-daily-cleanup <<'CLEANUP'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-exec 9>/run/runner-daily-cleanup.lock
-flock -n 9 || exit 0
-
-# Never compete with a GitHub worker or a running Forgejo/Docker job. A
-# persistent timer will try again after the next daily trigger.
-if pgrep -u runner -f 'Runner.Worker' >/dev/null 2>&1 \
-   || docker ps -q | grep -q .; then
-  exit 0
-fi
-
-# Docker never prunes running containers or resources currently referenced by
-# them. Volumes are excluded unless the operator opted in explicitly, because
-# an unattached volume can still hold real data.
-docker container prune -f --filter 'until=24h'
-docker network prune -f --filter 'until=24h'
-docker image prune -af --filter 'until=168h'
-docker builder prune -af --filter 'until=24h' --keep-storage 2GB \
-  || docker builder prune -af --filter 'until=24h'
-if [[ "${DAILY_CLEANUP_VOLUMES:-0}" == 1 ]]; then
-  # Only volumes that no container references are removed.
-  docker volume prune -af || docker volume prune -f
-fi
-
-# A workspace is stale when none of its files were touched recently. The
-# directory mtime is deliberately ignored: a repository that ran a job today
-# keeps a fresh mtime while its stale checkouts underneath survive.
-workspace_is_stale() {
-  local dir="$1" age_days="$2"
-  [[ -d "$dir" ]] || return 1
-  find "$dir" -xdev -type f -newermt "-${age_days} days" -print -quit 2>/dev/null \
-    | grep -q . && return 1
-  return 0
-}
-
-# Remove runner workspaces, keeping the downloaded actions and tool caches.
-clean_workspaces() {
-  local root="$1" age_days="$2" dir name
-  [[ -d "$root" ]] || return 0
-  while IFS= read -r -d '' dir; do
-    name="$(basename -- "$dir")"
-    case "$name" in
-      _actions|_tool|_temp) continue ;;
-    esac
-    if workspace_is_stale "$dir" "$age_days"; then
-      rm -rf -- "$dir"
-    fi
-  done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -print0)
-}
-
-# Remove the runner's temporary job directories. The old-directory list is
-# captured before the files are deleted, because deleting a file refreshes the
-# mtime of its parent. Directories are removed with rmdir, which tolerates a
-# directory that still holds recent files instead of aborting the cleanup.
-clean_temp() {
-  local root="$1" age_days="$2" dir old_dirs
-  [[ -d "$root" ]] || return 0
-  old_dirs="$(mktemp)"
-  find "$root" -depth -mindepth 1 -type d -mtime "+${age_days}" -print >"$old_dirs" 2>/dev/null || true
-  find "$root" -mindepth 1 -mtime "+${age_days}" \( -type f -o -type l \) -delete 2>/dev/null || true
-  while IFS= read -r dir; do
-    [[ -d "$dir" ]] || continue
-    rmdir -- "$dir" 2>/dev/null || true
-  done <"$old_dirs"
-  rm -f -- "$old_dirs"
-}
-
-# Drop downloaded action and runner-tool versions that have not been used for
-# a while. The newest version of each package is always kept.
-clean_cache_versions() {
-  local base="$1" age_days="$2" pkg dir newest
-  [[ -d "$base" ]] || return 0
-  while IFS= read -r -d '' pkg; do
-    local -a versions=()
-    while IFS= read -r -d '' dir; do
-      versions+=("$dir")
-    done < <(find "$pkg" -mindepth 1 -maxdepth 1 -type d -print0)
-    ((${#versions[@]} > 0)) || continue
-    newest="${versions[0]}"
-    for dir in "${versions[@]}"; do
-      if [[ "$dir" -nt "$newest" ]]; then
-        newest="$dir"
-      fi
-    done
-    for dir in "${versions[@]}"; do
-      if [[ "$dir" != "$newest" ]] && workspace_is_stale "$dir" "$age_days"; then
-        rm -rf -- "$dir"
-      fi
-    done
-  done < <(find "$base" -depth -mindepth 1 -type d -print0)
-}
-
-# Remove stale job workspaces but preserve downloaded actions and tools.
-# GitHub runners work in /opt/actions-runner/_work, Forgejo runners in
-# /home/runner/work.
-for root in /opt/actions-runner/_work /home/runner/work; do
-  clean_workspaces "$root" 1
-  clean_temp "${root}/_temp" 1
-  clean_cache_versions "${root}/_actions" 30
-  clean_cache_versions "${root}/_tool" 30
-done
-
-# Runner diagnostic logs are never pruned by the runner itself.
-if [[ -d /opt/actions-runner/_diag ]]; then
-  find /opt/actions-runner/_diag -mindepth 1 -maxdepth 1 -type f -mtime +7 -delete
-  find /opt/actions-runner/_diag -mindepth 1 -maxdepth 1 -type d -empty -delete
-fi
-
-if command -v go >/dev/null 2>&1; then
-  runuser -u runner -- go clean -cache -testcache || true
-fi
-
-apt-get clean
-journalctl --vacuum-time=7d >/dev/null
-CLEANUP
-  chmod 0755 /usr/local/sbin/runner-daily-cleanup
+  # Body is generated on the host by write_daily_cleanup_script and pushed to
+  # /root/runner-daily-cleanup before this bootstrap runs.
+  [[ -s /root/runner-daily-cleanup ]] \
+    || { echo "missing generated /root/runner-daily-cleanup" >&2; exit 1; }
+  install -o root -g root -m 0755 /root/runner-daily-cleanup /usr/local/sbin/runner-daily-cleanup
+  rm -f /root/runner-daily-cleanup
 
   cat >/etc/systemd/system/runner-daily-cleanup.service <<'UNIT'
 [Unit]
@@ -1051,9 +1030,15 @@ ensure_base_vm() {
     log "📦 Installing the base toolchain and Docker once (apt progress follows)"
     write_base_bootstrap
     incus file push "$TEMP_DIR/base-bootstrap.sh" "$BASE_VM/root/base-bootstrap.sh"
+    if [[ "${DAILY_CLEANUP:-1}" == 1 ]]; then
+      write_generated_guest_script "$SCRIPT_DIR/cleanup-runner-disks.sh" \
+        write_daily_cleanup_script "$TEMP_DIR/runner-daily-cleanup"
+      incus file push "$TEMP_DIR/runner-daily-cleanup" "$BASE_VM/root/runner-daily-cleanup"
+    fi
     incus exec "$BASE_VM" --env APT_FORCE_IPV4="$APT_FORCE_IPV4" \
       --env GUEST_SWAP_SIZE="$GUEST_SWAP_SIZE" --env DAILY_CLEANUP="$DAILY_CLEANUP" \
       --env DAILY_CLEANUP_VOLUMES="$DAILY_CLEANUP_VOLUMES" \
+      --env RUNNER_CLASS="$RUNNER_CLASS" --env FLUTTER_VERSION="$FLUTTER_VERSION" \
       -- bash /root/base-bootstrap.sh
     incus exec "$BASE_VM" -- rm -f /root/base-bootstrap.sh
   fi
@@ -1341,6 +1326,7 @@ args=(--unattended --url "https://github.com/$ORG" --token "$token" --name "$VM_
 [[ "$REPLACE" != 1 ]] || args+=(--replace)
 runuser -u runner -- ./config.sh "${args[@]}"
 ./svc.sh install runner
+bash /root/apply-runner-env "$(cat .service)"
 ./svc.sh start
 systemctl is-active --quiet "$(cat .service)"
 GUEST
@@ -1373,6 +1359,11 @@ ensure_runner_vm() {
     fi
     service_name="$(incus exec "$name" -- sh -c 'cat /opt/actions-runner/.service 2>/dev/null' || true)"
     [[ -n "$service_name" ]] || die "$name is configured but its service metadata is missing."
+    write_generated_guest_script "$SCRIPT_DIR/fix-runner-tools.sh" \
+      write_apply_runner_env_script "$TEMP_DIR/apply-runner-env"
+    incus file push "$TEMP_DIR/apply-runner-env" "$name/root/apply-runner-env"
+    incus exec "$name" -- bash /root/apply-runner-env "$service_name"
+    incus exec "$name" -- rm -f /root/apply-runner-env
     incus exec "$name" -- systemctl enable --now "$service_name"
     log "$name is already configured; no duplicate registration performed."
     return
@@ -1396,12 +1387,15 @@ ensure_runner_vm() {
   incus file push "$TEMP_DIR/registration-token" "$name/run/github-runner-registration-token"
   incus exec "$name" -- chmod 600 /run/github-runner-registration-token
   write_runner_install "$name" "$replace"
+  write_generated_guest_script "$SCRIPT_DIR/fix-runner-tools.sh" \
+    write_apply_runner_env_script "$TEMP_DIR/apply-runner-env"
+  incus file push "$TEMP_DIR/apply-runner-env" "$name/root/apply-runner-env"
   incus file push "$TEMP_DIR/runner-install.sh" "$name/root/runner-install.sh"
   if ! incus exec "$name" -- bash /root/runner-install.sh "$name" "$ORG" "$RUNNER_GROUP" "$RUNNER_VERSION" "$replace" "$RUNNER_LABELS"; then
-    incus exec "$name" -- rm -f /run/github-runner-registration-token /root/runner-install.sh || true
+    incus exec "$name" -- rm -f /run/github-runner-registration-token /root/runner-install.sh /root/apply-runner-env || true
     die "Runner installation failed in $name. The VM was kept for inspection and will not be duplicated on rerun."
   fi
-  incus exec "$name" -- rm -f /root/runner-install.sh /run/github-runner-registration-token
+  incus exec "$name" -- rm -f /root/runner-install.sh /root/apply-runner-env /run/github-runner-registration-token
   : >"$TEMP_DIR/registration-token"
   log "🐗 $name escaped into $ORG / $RUNNER_GROUP and is running as a systemd service."
 }
