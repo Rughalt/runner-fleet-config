@@ -240,11 +240,9 @@ MOUNTPOINT="$SYM"
 APPLY=1
 check_not "a symlinked _work is not a safe guest path" \
   path_is_safe_under_mount "$SYM" "$SYM/opt/actions-runner/_work"
-if ( wipe_allowlisted_dir "$SYM" /opt/actions-runner/_work ) >/dev/null 2>&1; then
-  fail "wipe refuses a symlinked allowlisted path"
-else
-  pass "wipe refuses a symlinked allowlisted path"
-fi
+SYM_OUT="$(wipe_allowlisted_dir "$SYM" /opt/actions-runner/_work 2>&1)"
+check "wipe warns when skipping a symlinked allowlisted path" \
+  grep -q 'Skipping /opt/actions-runner/_work' <<<"$SYM_OUT"
 check "the symlink escape target was not deleted" test -f "$WORK/host-escape/file"
 check "find -P is used for guest walks" grep -qE 'find -P' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "guest mounts request nosymfollow" grep -q 'nosymfollow' "$SCRIPT_DIR/rescue-runner-disks.sh"
@@ -409,6 +407,10 @@ check "ZFS volumes use zfs.pool_name" grep -q 'zfs.pool_name' "$SCRIPT_DIR/rescu
 check "apply qcow2 attach enables discard unmap" grep -q 'discard=unmap' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "dry-run losetup is read-only" grep -q 'losetup -f --show -r -P' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "dry-run qemu-nbd is read-only" grep -q 'qemu-nbd --connect=.*--read-only' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "apply does not remount rw onto a noload probe" \
+  grep -qE 'mount -o remount' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "all-VM mode waits on a background subshell" \
+  grep -q 'wait "$!"' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "seele lock is held for the attach window" \
   grep -q '/run/lock/seele-runners.lock' "$SCRIPT_DIR/rescue-runner-disks.sh"
 
@@ -620,7 +622,14 @@ run_real_loop_e2e() {
   disk_is_held() { return 1; }
   print_host_df() { printf 'host-df %s\n' "$1"; }
   print_pool_backing_usage() { return 0; }
-  fstrim() { printf 'fstrim %s\n' "$*" || true; return 0; }
+
+  local apply_mounts="$WORK/apply-mounts" guest_fstrim="$WORK/guest-fstrim.out"
+  eval "$(declare -f mount_guest_root | sed '1s/mount_guest_root/_orig_mount_guest_root/')"
+  mount_guest_root() {
+    _orig_mount_guest_root
+    awk -v mp="$MOUNTPOINT" '$2==mp {print}' /proc/mounts >"$apply_mounts"
+    command fstrim -v "$MOUNTPOINT" | tee "$guest_fstrim"
+  }
 
   APPLY=1
   START_AFTER=0
@@ -628,6 +637,11 @@ run_real_loop_e2e() {
   ATTACHED_LOOP=""
   MOUNTPOINT=""
   rescue_vm "$vm"
+
+  check_not "apply mount lacks noload" grep -q noload "$apply_mounts"
+  check_not "apply mount lacks norecovery" grep -q norecovery "$apply_mounts"
+  check "apply mount is read-write" grep -q ' rw,' "$apply_mounts"
+  check "fstrim -v succeeded on the loop-backed ext4 guest" test -s "$guest_fstrim"
 
   check_eq "real loop e2e cleared ATTACHED_LOOP" "" "${ATTACHED_LOOP:-}"
   check_eq "real loop e2e cleared MOUNTPOINT" "" "${MOUNTPOINT:-}"

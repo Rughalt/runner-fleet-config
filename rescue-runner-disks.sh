@@ -597,7 +597,8 @@ attach_disk_image() {
     return 0
   fi
   if [[ "$APPLY" == 1 ]]; then
-    loop="$(losetup -f --show -P "$image")" \
+    loop="$(losetup -f --show -P --discard "$image" 2>/dev/null \
+      || losetup -f --show -P "$image")" \
       || die "Could not attach '$image' via losetup. Is the VM fully stopped?"
   else
     loop="$(losetup -f --show -r -P "$image")" \
@@ -653,12 +654,31 @@ try_mount_ro() {
   mount -o "$opts" "$src" "$dest"
 }
 
-remount_guest_rw() {
-  local mp="$1"
-  if mount -o remount,rw,nosuid,nodev,noatime,nosymfollow "$mp" 2>/dev/null; then
+try_mount_rw() {
+  local src="$1" dest="$2"
+  local opts="rw,nosuid,nodev,noatime"
+  if mount -o "${opts},nosymfollow" "$src" "$dest" 2>/dev/null; then
     return 0
   fi
-  mount -o remount,rw,nosuid,nodev,noatime "$mp"
+  mount -o "$opts" "$src" "$dest"
+}
+
+# A read-write remount keeps noload/norecovery/nologreplay from the RO probe
+# (ext4 then FITRIM returns EROFS; xfs/btrfs refuse the remount). Umount first.
+mount_guest_rw() {
+  local src="$1" dest="$2" opts
+  umount "$dest" 2>/dev/null || umount -l "$dest" \
+    || die "Could not unmount $dest after the read-only probe."
+  try_mount_rw "$src" "$dest" \
+    || die "Could not mount $src read-write at $dest after the read-only probe."
+  opts="$(awk -v mp="$dest" '$2==mp {print $4}' /proc/mounts | tail -n1)"
+  [[ -n "$opts" ]] || die "apply mount $dest is missing from /proc/mounts."
+  [[ ",$opts," == *,rw,* ]] || die "apply mount $dest is not read-write ($opts)."
+  case ",$opts," in
+    *,noload,*|*,norecovery,*|*,nologreplay,*)
+      die "apply mount $dest kept a no-journal option ($opts). Never remount rw from a noload/norecovery/nologreplay probe."
+      ;;
+  esac
 }
 
 mount_guest_root() {
@@ -682,8 +702,7 @@ mount_guest_root() {
       if partition_looks_like_root "$mp"; then
         ATTACHED_PARTITION="$part"
         if [[ "$APPLY" == 1 ]]; then
-          remount_guest_rw "$mp" \
-            || die "Could not remount $mp read-write after a successful read-only probe."
+          mount_guest_rw "$part" "$mp"
         fi
         return 0
       fi
@@ -696,14 +715,20 @@ mount_guest_root() {
 # ---------------------------------------------------------------------------
 # Guest cleanup against a mounted root
 # ---------------------------------------------------------------------------
+warn_skip_unsafe_guest_path() {
+  local path="$1" rel="$2"
+  path_is_safe_under_mount "$MOUNTPOINT" "$path" && return 0
+  warn "Skipping $rel: symlink escape or path is outside $MOUNTPOINT."
+  return 1
+}
+
 plan_or_rm_tree_contents() {
   local path="$1" kind="${2:-tree}"
   is_protected_guest_path "$path" && {
     warn "refusing to touch protected path $path"
     return 1
   }
-  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
-    || die "Refusing $path: symlink escape or path is outside $MOUNTPOINT."
+  warn_skip_unsafe_guest_path "$path" "$path" || return 1
   if [[ ! -e "$path" ]]; then
     return 0
   fi
@@ -725,8 +750,7 @@ wipe_allowlisted_dir() {
   path="$(guest_abs "$guest" "$rel")"
   is_protected_guest_path "$path" && die "Refusing to wipe protected path $path."
   [[ -e "$path" ]] || return 0
-  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
-    || die "Refusing $rel: symlink escape or path is outside $MOUNTPOINT."
+  warn_skip_unsafe_guest_path "$path" "$rel" || return 0
   [[ -d "$path" ]] || return 0
   plan_or_rm_tree_contents "$path" "allowlisted $rel"
 }
@@ -735,15 +759,16 @@ clean_apt_archives() {
   local guest="$1" path
   path="$(guest_abs "$guest" /var/cache/apt/archives)"
   [[ -d "$path" ]] || return 0
-  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
-    || die "Refusing apt archives: symlink escape or path is outside $MOUNTPOINT."
+  warn_skip_unsafe_guest_path "$path" /var/cache/apt/archives || return 0
   if [[ "$APPLY" != 1 ]]; then
     printf 'dry-run: would delete *.deb under %s\n' "$path"
     return 0
   fi
   find -P "$path" -xdev -maxdepth 1 -type f -name '*.deb' -delete 2>/dev/null || true
-  if [[ -d "$path/partial" ]] && path_is_safe_under_mount "$MOUNTPOINT" "$path/partial"; then
-    find -P "$path/partial" -xdev -mindepth 1 -delete 2>/dev/null || true
+  if [[ -d "$path/partial" ]]; then
+    if warn_skip_unsafe_guest_path "$path/partial" /var/cache/apt/archives/partial; then
+      find -P "$path/partial" -xdev -mindepth 1 -delete 2>/dev/null || true
+    fi
   fi
   printf 'cleaned apt archives under %s\n' "$path"
 }
@@ -752,8 +777,7 @@ clean_journals() {
   local guest="$1" path
   path="$(guest_abs "$guest" /var/log/journal)"
   [[ -d "$path" ]] || return 0
-  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
-    || die "Refusing journals: symlink escape or path is outside $MOUNTPOINT."
+  warn_skip_unsafe_guest_path "$path" /var/log/journal || return 0
   if [[ "$APPLY" != 1 ]]; then
     printf 'dry-run: would delete journal files older than %s days under %s\n' \
       "$JOURNAL_MAX_AGE_DAYS" "$path"
@@ -782,13 +806,14 @@ rescue_guest_root() {
   wipe_allowlisted_dir "$guest" /opt/actions-runner/_work
   wipe_allowlisted_dir "$guest" /opt/actions-runner/_diag
   wipe_allowlisted_dir "$guest" /home/runner/work
-  if [[ -d "$(guest_abs "$guest" /opt/hostedtoolcache)" ]] \
-     && path_is_safe_under_mount "$MOUNTPOINT" "$(guest_abs "$guest" /opt/hostedtoolcache)"; then
-    if [[ "$APPLY" == 1 ]]; then
-      clean_cache_versions "$(guest_abs "$guest" /opt/hostedtoolcache)" "$CACHE_MAX_AGE_DAYS" 0
-    else
-      printf 'dry-run: would prune old versions under %s\n' \
-        "$(guest_abs "$guest" /opt/hostedtoolcache)"
+  if [[ -d "$(guest_abs "$guest" /opt/hostedtoolcache)" ]]; then
+    if warn_skip_unsafe_guest_path "$(guest_abs "$guest" /opt/hostedtoolcache)" /opt/hostedtoolcache; then
+      if [[ "$APPLY" == 1 ]]; then
+        clean_cache_versions "$(guest_abs "$guest" /opt/hostedtoolcache)" "$CACHE_MAX_AGE_DAYS" 0
+      else
+        printf 'dry-run: would prune old versions under %s\n' \
+          "$(guest_abs "$guest" /opt/hostedtoolcache)"
+      fi
     fi
   fi
   clean_apt_archives "$guest"
@@ -926,12 +951,13 @@ rescue_all_owned() {
   for vm in "${instances[@]}"; do
     [[ -n "$vm" ]] || continue
     found=1
-    # Own trap per VM so die/failure cannot skip detach, and so a failed VM
-    # cannot disable set -e for the rest of the run.
-    if (
+    # Background subshell (not `if ( )`): a conditional would disable set -e
+    # inside rescue_vm. Each VM still gets its own EXIT trap for detach.
+    (
       trap detach_disk EXIT
       rescue_vm "$vm"
-    ); then
+    ) &
+    if wait "$!"; then
       :
     else
       warn "Rescue of '$vm' failed."
