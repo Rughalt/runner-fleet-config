@@ -17,6 +17,8 @@ readonly EMERGENCY_DISK_PERCENT=98
 readonly WORKSPACE_MAX_AGE_DAYS=1
 readonly CACHE_MAX_AGE_DAYS=30
 readonly DIAG_MAX_AGE_DAYS=7
+readonly ACT_CACHE_MAX_AGE_DAYS=7
+readonly ACT_CACHE_MAX_BYTES=2147483648
 readonly LOCK_FILE=/run/lock/runner-fleet-disk-cleanup.lock
 readonly POTATO_STATE=/etc/runner-fleet-config/potato-runner.json
 readonly POTATO_GITHUB_DIR=/opt/actions-runner
@@ -113,6 +115,9 @@ write_shared_constants() {
 readonly WORKSPACE_MAX_AGE_DAYS=1
 readonly CACHE_MAX_AGE_DAYS=30
 readonly DIAG_MAX_AGE_DAYS=7
+readonly ACT_CACHE_MAX_AGE_DAYS=7
+readonly ACT_CACHE_MAX_BYTES=2147483648
+readonly DISK_THRESHOLD_PERCENT=70
 CONSTANTS
 }
 
@@ -298,6 +303,28 @@ clean_diag_logs() {
   fi
   find "$diag_dir" -mindepth 1 -maxdepth 1 -type d -empty -delete
 }
+
+# Age-then-size cap for Forgejo/act cache trees. Oldest files go first after
+# the age pass; a max_bytes of 0 means "age only". Never follows mounts.
+clean_sized_cache() {
+  local root="$1" age_days="$2" max_bytes="$3" used file
+  [[ -d "$root" ]] || return 0
+  [[ "$age_days" =~ ^[0-9]+$ && "$max_bytes" =~ ^[0-9]+$ ]] || return 0
+  find "$root" -xdev \( -type f -o -type l \) -mtime "+${age_days}" -delete 2>/dev/null || true
+  find "$root" -xdev -depth -mindepth 1 -type d -empty -delete 2>/dev/null || true
+  ((max_bytes > 0)) || return 0
+  used="$(find "$root" -xdev -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {printf "%d", s+0}')"
+  [[ "$used" =~ ^[0-9]+$ ]] || return 0
+  ((used > max_bytes)) || return 0
+  while IFS= read -r file; do
+    [[ -n "$file" && -e "$file" ]] || continue
+    rm -f -- "$file" || true
+    used="$(find "$root" -xdev -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {printf "%d", s+0}')"
+    [[ "$used" =~ ^[0-9]+$ ]] || break
+    ((used > max_bytes)) || break
+  done < <(find "$root" -xdev -type f -printf '%T@\t%p\n' 2>/dev/null | sort -n | cut -f2-)
+  find "$root" -xdev -depth -mindepth 1 -type d -empty -delete 2>/dev/null || true
+}
 HELPERS
 }
 
@@ -338,6 +365,13 @@ if [[ "${DAILY_CLEANUP_VOLUMES:-0}" == 1 ]]; then
   docker volume prune -af || docker volume prune -f
 fi
 
+pct="$(df -P / | awk 'NR==2 {gsub(/%/, "", $5); print $5}')"
+if [[ "$pct" =~ ^[0-9]+$ ]] && ((pct >= DISK_THRESHOLD_PERCENT)); then
+  docker image prune -af --filter 'until=48h'
+  docker builder prune -af --keep-storage 2GB \
+    || docker builder prune -af
+fi
+
 for root in /opt/actions-runner/_work /home/runner/work; do
   clean_workspaces "$root" 1 0
   clean_temp "${root}/_temp" 1 0
@@ -346,6 +380,8 @@ for root in /opt/actions-runner/_work /home/runner/work; do
 done
 clean_cache_versions /opt/hostedtoolcache 30 0
 clean_diag_logs /opt/actions-runner/_diag 7 0
+clean_sized_cache /home/runner/.cache/act "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+clean_sized_cache /home/runner/.cache/actcache "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
 
 if command -v go >/dev/null 2>&1; then
   runuser -u runner -- go clean -cache -testcache || true
@@ -353,6 +389,7 @@ fi
 
 apt-get clean
 journalctl --vacuum-time=7d >/dev/null
+fstrim -av || true
 DAILY
   } >"$destination"
   chmod 0755 "$destination"
@@ -404,6 +441,8 @@ clean_cache_versions "${work_dir}/_actions" "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_cache_versions "${work_dir}/_tool" "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_cache_versions /opt/hostedtoolcache "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_diag_logs "$diag_dir" "$DIAG_MAX_AGE_DAYS" "$aggressive"
+clean_sized_cache /home/runner/.cache/act "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+clean_sized_cache /home/runner/.cache/actcache "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
 
 if command -v go >/dev/null 2>&1; then
   runuser -u runner -- go clean -cache -testcache || true
@@ -1239,6 +1278,8 @@ cleanup_local() {
     clean_cache_versions "${work_root}/_tool" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_cache_versions "$HOSTED_TOOL_CACHE" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_diag_logs "$diag_root" "$DIAG_MAX_AGE_DAYS" "$AGGRESSIVE"
+    clean_sized_cache "${home}/.cache/act" "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+    clean_sized_cache "${home}/.cache/actcache" "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
     if command -v go >/dev/null 2>&1; then
       runuser -u "$user" -- go clean -cache -testcache || true
     fi

@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Unit tests for apply-docker-limits.sh. No Incus, Docker daemon, or real runner.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/apply-docker-limits.sh"
+
+PASSED=0
+FAILED=0
+
+pass() { printf '  ok   %s\n' "$1"; PASSED=$(( PASSED + 1 )); }
+fail() { printf '  FAIL %s\n' "$1"; FAILED=$(( FAILED + 1 )); }
+
+check() {
+  local description="$1"
+  shift
+  if "$@"; then
+    pass "$description"
+  else
+    fail "$description"
+  fi
+}
+
+check_not() {
+  local description="$1"
+  shift
+  if "$@"; then
+    fail "$description"
+  else
+    pass "$description"
+  fi
+}
+
+check_eq() {
+  local description="$1" expected="$2" actual="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    pass "$description"
+  else
+    fail "$description (expected '$expected', got '$actual')"
+  fi
+}
+
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+APPLY_DOCKER_LIMITS_ROOT="$WORK"
+
+echo "== job-cleanup script =="
+
+JOB="$WORK/runner-job-cleanup"
+write_job_cleanup_script "$JOB"
+check "job-cleanup is valid bash" bash -n "$JOB"
+check "job-cleanup prunes stopped containers" grep -q 'docker container prune' "$JOB"
+check "job-cleanup prunes dangling images only" grep -q 'docker image prune -f' "$JOB"
+check_not "job-cleanup does not prune all unused images" grep -q 'docker image prune -af' "$JOB"
+check "job-cleanup keeps 2GB of build cache" grep -q -- '--keep-storage 2GB' "$JOB"
+check_not "job-cleanup never prunes volumes" grep -q 'volume prune' "$JOB"
+check_not "job-cleanup never kills containers" grep -qE 'docker (kill|rm)' "$JOB"
+check "job-cleanup uses a safe PATH for runsvc.sh .path" grep -q '/usr/sbin:/usr/bin:/sbin:/bin' "$JOB"
+check "job-cleanup --if-idle skips while a job runs" grep -q 'Runner.Worker' "$JOB"
+check "job-cleanup hook never fails the GitHub job" grep -q "trap 'exit 0' ERR" "$JOB"
+
+echo
+echo "== daemon.json merge =="
+
+mkdir -p "$WORK/etc/docker"
+printf '%s\n' '{"insecure-registries":["registry.internal"],"log-level":"warn"}' \
+  >"$WORK/etc/docker/daemon.json"
+DRY_RUN=0
+merge_daemon_json
+check "merge keeps unrelated daemon.json keys" \
+  jq -e '.["insecure-registries"] == ["registry.internal"] and .["log-level"] == "warn"' \
+    "$WORK/etc/docker/daemon.json"
+check "merge enables builder GC" \
+  jq -e '.builder.gc.enabled == true and .builder.gc.defaultKeepStorage == "5GB"' \
+    "$WORK/etc/docker/daemon.json"
+check "merge sets json-file log rotation" \
+  jq -e '.["log-driver"] == "json-file" and .["log-opts"]["max-size"] == "10m" and .["log-opts"]["max-file"] == "3"' \
+    "$WORK/etc/docker/daemon.json"
+
+if merge_daemon_json; then
+  fail "a second merge reports no change"
+else
+  pass "a second merge reports no change"
+fi
+
+echo
+echo "== dry-run writes nothing =="
+
+DRY_TREE="$WORK/dry"
+mkdir -p "$DRY_TREE/etc/docker" "$DRY_TREE/opt/actions-runner"
+printf '%s\n' '{"log-level":"info"}' >"$DRY_TREE/etc/docker/daemon.json"
+printf 'LANG=C.UTF-8\n' >"$DRY_TREE/opt/actions-runner/.env"
+touch "$DRY_TREE/opt/actions-runner/.runner"
+BEFORE="$(find "$DRY_TREE" -type f -exec sha256sum {} + | sort)"
+APPLY_DOCKER_LIMITS_ROOT="$DRY_TREE"
+DRY_RUN=1
+apply_docker_limits_on_host >/dev/null
+AFTER="$(find "$DRY_TREE" -type f -exec sha256sum {} + | sort)"
+check_eq "dry-run does not create or rewrite files" "$BEFORE" "$AFTER"
+check_not "dry-run does not enable systemd units" test -f "$DRY_TREE/systemctl.log"
+
+echo
+echo "== GitHub hook merge =="
+
+APPLY_DOCKER_LIMITS_ROOT="$WORK"
+DRY_RUN=0
+mkdir -p "$WORK/opt/actions-runner"
+touch "$WORK/opt/actions-runner/.runner"
+printf 'LANG=C.UTF-8\nSOME_TOKEN=keep-me\n' >"$WORK/opt/actions-runner/.env"
+if merge_github_hook; then
+  pass "GitHub hook is inserted when missing"
+else
+  fail "GitHub hook is inserted when missing"
+fi
+check "existing .env keys are preserved" grep -qx 'LANG=C.UTF-8' "$WORK/opt/actions-runner/.env"
+check "unrelated .env values are not dumped or dropped" \
+  grep -qx 'SOME_TOKEN=keep-me' "$WORK/opt/actions-runner/.env"
+check "hook points at the job-cleanup script" \
+  grep -qx "ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/sbin/runner-job-cleanup" \
+    "$WORK/opt/actions-runner/.env"
+if merge_github_hook; then
+  fail "a second hook merge reports no change"
+else
+  pass "a second hook merge reports no change"
+fi
+
+echo
+echo "== Forgejo cache.dir merge =="
+
+mkdir -p "$WORK/home/runner" "$WORK/etc/forgejo-runner"
+printf '%s\n' '{"log":{"level":"info"},"runner":{"capacity":1},"server":{"connections":{"forgejo":{"token":"secret"}}}}' \
+  >"$WORK/home/runner/runner-config.yml"
+if merge_forgejo_cache_config; then
+  pass "Forgejo cache.dir is inserted when missing"
+else
+  fail "Forgejo cache.dir is inserted when missing"
+fi
+check "Forgejo cache.dir is set" \
+  jq -e '.cache.enabled == true and .cache.dir == "/home/runner/.cache/act"' \
+    "$WORK/home/runner/runner-config.yml"
+check "Forgejo token is not dropped" \
+  jq -e '.server.connections.forgejo.token == "secret"' \
+    "$WORK/home/runner/runner-config.yml"
+if merge_forgejo_cache_config; then
+  fail "a second Forgejo cache merge reports no change"
+else
+  pass "a second Forgejo cache merge reports no change"
+fi
+
+echo
+echo "== apply on a fake GitHub guest =="
+
+# Sourced helpers read these globals (shellcheck cannot see that from here).
+# shellcheck disable=SC2034
+APPLY_DOCKER_LIMITS_ROOT="$WORK/guest"
+mkdir -p "$WORK/guest/opt/actions-runner" "$WORK/guest/root"
+touch "$WORK/guest/opt/actions-runner/.runner"
+touch "$WORK/guest/docker-busy"
+printf 'LANG=C\n' >"$WORK/guest/opt/actions-runner/.env"
+printf 'actions.runner.service\n' >"$WORK/guest/opt/actions-runner/.service"
+DRY_RUN=0
+# shellcheck disable=SC2034
+INSTALL_DAILY_CLEANUP=0
+apply_docker_limits_on_host >/dev/null
+check "job-cleanup is installed on the fake guest" \
+  test -x "$WORK/guest/usr/local/sbin/runner-job-cleanup"
+check "daemon.json is created when missing" \
+  jq -e '.builder.gc.enabled == true' "$WORK/guest/etc/docker/daemon.json"
+check "idle unit files are written" \
+  test -f "$WORK/guest/etc/systemd/system/runner-idle-cleanup.timer"
+check "GitHub apply does not enable the Forgejo idle timer" \
+  bash -c '! grep -q "enable --now runner-idle-cleanup.timer" "$1"' _ \
+    "$WORK/guest/systemctl.log"
+check "fstrim.timer is enabled" \
+  grep -q 'enable --now fstrim.timer' "$WORK/guest/systemctl.log"
+check "busy Docker is not restarted" \
+  bash -c '! grep -q "restart docker.service" "$1"' _ "$WORK/guest/systemctl.log"
+
+echo
+echo "== guest installer script =="
+
+GUEST_APPLY="$WORK/apply-guest.sh"
+write_guest_apply_script "$GUEST_APPLY"
+check "the guest apply script is valid bash" bash -n "$GUEST_APPLY"
+check "the guest apply script embeds job-cleanup" grep -q 'docker container prune' "$GUEST_APPLY"
+check "the guest apply script never volume-prunes" \
+  bash -c '! grep -q "volume prune" "$1"' _ "$GUEST_APPLY"
+
+echo
+echo "== provisioner and heal wiring =="
+
+check "Seele provisioner pushes apply-docker-limits into the golden VM" \
+  grep -q 'write_guest_apply_script' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "Seele provisioner applies limits on GitHub and Forgejo clones" \
+  grep -q 'apply_docker_limits_to_guest' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "potato provisioner applies limits locally after install" \
+  grep -q 'apply-docker-limits.sh" --apply --local' "$SCRIPT_DIR/provision-potato-runner.sh"
+check "Seele Forgejo config sets cache.dir" \
+  grep -q 'cache: {enabled: true, dir: \$cache}' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "potato Forgejo config sets cache.dir" \
+  grep -q 'cache:{enabled:true, dir:\$cache}' "$SCRIPT_DIR/provision-potato-runner.sh"
+check "heal-runners Forgejo config sets cache.dir" \
+  grep -q 'cache: {enabled: true, dir: \$cache}' "$SCRIPT_DIR/heal-runners.sh"
+check "heal-runners auto-cleans RUNNING VMs at 85%" \
+  grep -q 'HOST_RECLAIM_PERCENT=85' "$SCRIPT_DIR/heal-runners.sh"
+check "heal-runners still skips pool growth at 95%" \
+  grep -q 'HOST_CRITICAL_PERCENT=95' "$SCRIPT_DIR/heal-runners.sh"
+check "heal-runners does not launch offline rescue unattended" \
+  bash -c '! grep -q "rescue-runner-disks.sh --apply" "$1" || grep -q "never on RUNNING VMs" "$1"' \
+    _ "$SCRIPT_DIR/heal-runners.sh"
+check "status dashboard reports disk limits" \
+  grep -q 'print_disk_limits' "$SCRIPT_DIR/runner-fleet-status.sh"
+check "golden-image packages still omit postgresql" \
+  bash -c "! grep -A3 '^packages=(' '$SCRIPT_DIR/provision-seele-runners.sh' | grep -q postgresql"
+
+echo
+echo "== command line =="
+
+parse_args --apply --vm selee-trotter-01
+check_eq "--apply disables dry-run" "0" "$DRY_RUN"
+check_eq "--vm is parsed" "selee-trotter-01" "$TARGET_VM"
+parse_args --dry-run --local
+check_eq "--dry-run is the default apply mode" "1" "$DRY_RUN"
+check_eq "--local selects local mode" "local" "$MODE"
+
+if ( parse_args --not-a-flag ) >/dev/null 2>&1; then
+  fail "an unknown option is rejected"
+else
+  pass "an unknown option is rejected"
+fi
+
+echo
+printf 'passed: %s   failed: %s\n' "$PASSED" "$FAILED"
+((FAILED == 0))

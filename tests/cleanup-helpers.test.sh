@@ -220,6 +220,30 @@ check "an old diagnostic log is removed" test ! -f "$DIAG_ROOT/worker-old.log"
 check "a recent diagnostic log survives" test -f "$DIAG_ROOT/worker-new.log"
 
 echo
+echo "== sized act/Forgejo cache =="
+
+ACT_CACHE="$WORK/act-cache"
+mkdir -p "$ACT_CACHE"
+printf 'old' >"$ACT_CACHE/old.bin"
+printf 'new' >"$ACT_CACHE/new.bin"
+age_days 10 "$ACT_CACHE/old.bin"
+clean_sized_cache "$ACT_CACHE" 7 0
+check "age-only act cache drops old files" test ! -f "$ACT_CACHE/old.bin"
+check "age-only act cache keeps recent files" test -f "$ACT_CACHE/new.bin"
+
+SIZE_CACHE="$WORK/act-size"
+mkdir -p "$SIZE_CACHE"
+head -c 400 /dev/zero >"$SIZE_CACHE/a.bin"
+head -c 400 /dev/zero >"$SIZE_CACHE/b.bin"
+head -c 400 /dev/zero >"$SIZE_CACHE/c.bin"
+age_days 2 "$SIZE_CACHE/a.bin"
+touch "$SIZE_CACHE/b.bin" "$SIZE_CACHE/c.bin"
+clean_sized_cache "$SIZE_CACHE" 30 500
+check "size cap removes oldest files first" test ! -f "$SIZE_CACHE/a.bin"
+check "size cap stops once under the limit" \
+  bash -c 'used=$(find "$1" -type f -printf "%s\n" | awk "{s+=\$1} END {printf \"%d\", s+0}"); test "$used" -le 500' _ "$SIZE_CACHE"
+
+echo
 echo "== generated guest scripts =="
 
 CLEANER="$WORK/runner-disk-cleanup"
@@ -247,6 +271,16 @@ check "the daily cleanup does not walk every nested directory as a version" \
 check "the daily cleanup uses a fixed package depth" grep -q 'pkg_depth=2' "$DAILY"
 check "the daily cleanup does not use .last-used" \
   bash -c '! grep -q last-used "$1"' _ "$DAILY"
+check "the daily cleanup fstrims so the host pool can reclaim blocks" \
+  grep -q 'fstrim -av' "$DAILY"
+check "the daily cleanup has a 70% image threshold prune" \
+  grep -q 'DISK_THRESHOLD_PERCENT' "$DAILY"
+check "the daily cleanup caps the Forgejo/act cache" \
+  grep -q '/home/runner/.cache/act' "$DAILY"
+check "the daily cleanup never volume-prunes without the opt-in" \
+  grep -q 'DAILY_CLEANUP_VOLUMES' "$DAILY"
+check "the guest cleaner caps the Forgejo/act cache" \
+  grep -q 'clean_sized_cache /home/runner/.cache/act' "$CLEANER"
 check "the golden-image bootstrap installs the generated daily cleanup" \
   grep -q 'write_daily_cleanup_script' "$SCRIPT_DIR/provision-seele-runners.sh"
 check "the golden-image bootstrap does not embed its own cleanup helpers" \
