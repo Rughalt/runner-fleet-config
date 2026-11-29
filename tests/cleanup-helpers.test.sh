@@ -137,6 +137,70 @@ check "an unused tool version is pruned" test ! -d "$CACHE_ROOT/_tool/runner-1/v
 check "the newest tool version is kept" test -d "$CACHE_ROOT/_tool/runner-1/v2"
 
 echo
+echo "== nested tool and action trees must not be gutted =="
+
+# Reproduction from issue #2: archive mtimes make every nested directory look
+# stale. The pruner must only consider _tool/<name>/<version>, never bin/lib.
+JDK_ROOT="$WORK/jdk/_tool"
+JDK_VER="$JDK_ROOT/Java_Temurin-Hotspot_jdk/17.0.20-101"
+mkdir -p "$JDK_VER/x64"/{bin,lib/server,lib/security,conf,include}
+for d in bin lib/server lib/security conf include; do
+  echo x >"$JDK_VER/x64/$d/f"
+done
+touch "$JDK_VER/x64.complete"
+find "$JDK_ROOT" -exec touch -d '2026-07-01' {} +
+touch -d '2026-07-02' "$JDK_VER/x64/lib/server"
+# Keep the version directory itself "newest" and recently used.
+touch "$JDK_VER"
+
+clean_cache_versions "$JDK_ROOT" 30 0
+
+check "a nested JDK bin/ directory is not pruned" test -f "$JDK_VER/x64/bin/f"
+check "a nested JDK conf/ directory is not pruned" test -f "$JDK_VER/x64/conf/f"
+check "a nested JDK include/ directory is not pruned" test -f "$JDK_VER/x64/include/f"
+check "a nested JDK lib/security directory is not pruned" test -f "$JDK_VER/x64/lib/security/f"
+check "a nested JDK lib/server directory is not pruned" test -f "$JDK_VER/x64/lib/server/f"
+check "the kept JDK .complete marker remains" test -f "$JDK_VER/x64.complete"
+
+# Two versions: the stale older tree is removed as a whole, including its
+# .complete marker, while the kept version's nested files survive.
+JDK2_ROOT="$WORK/jdk2/_tool"
+JDK2_OLD="$JDK2_ROOT/Java_Temurin-Hotspot_jdk/17.0.19-101"
+JDK2_NEW="$JDK2_ROOT/Java_Temurin-Hotspot_jdk/17.0.20-101"
+mkdir -p "$JDK2_OLD/x64"/{bin,lib} "$JDK2_NEW/x64"/{bin,lib}
+echo old >"$JDK2_OLD/x64/bin/java"
+echo new >"$JDK2_NEW/x64/bin/java"
+touch "$JDK2_OLD/x64.complete" "$JDK2_NEW/x64.complete"
+age_days 60 "$JDK2_OLD/x64/bin/java" "$JDK2_OLD/x64" "$JDK2_OLD" "$JDK2_OLD/x64.complete"
+touch "$JDK2_NEW" "$JDK2_NEW/x64" "$JDK2_NEW/x64/bin/java" "$JDK2_NEW/x64.complete"
+
+clean_cache_versions "$JDK2_ROOT" 30 0
+
+check "an unused JDK version directory is pruned whole" test ! -d "$JDK2_OLD"
+check "the unused JDK .complete marker is removed with the version" \
+  test ! -e "$JDK2_OLD/x64.complete"
+check "the newest JDK version directory is kept" test -d "$JDK2_NEW/x64/bin"
+check "the newest JDK nested bin/java is kept" test -f "$JDK2_NEW/x64/bin/java"
+check "the newest JDK .complete marker is kept" test -f "$JDK2_NEW/x64.complete"
+
+# _actions/<owner>/<repo>/<ref>/dist/... must keep dist inside the kept ref.
+ACT_ROOT="$WORK/actions/_actions"
+ACT_OLD="$ACT_ROOT/actions/checkout/v3"
+ACT_NEW="$ACT_ROOT/actions/checkout/v4"
+mkdir -p "$ACT_OLD/dist" "$ACT_NEW/dist"
+echo old >"$ACT_OLD/dist/index.js"
+echo new >"$ACT_NEW/dist/index.js"
+age_days 60 "$ACT_OLD/dist/index.js" "$ACT_OLD/dist" "$ACT_OLD"
+touch "$ACT_NEW" "$ACT_NEW/dist" "$ACT_NEW/dist/index.js"
+
+clean_cache_versions "$ACT_ROOT" 30 0
+
+check "an unused action ref is pruned whole" test ! -d "$ACT_OLD"
+check "the newest action ref is kept" test -d "$ACT_NEW"
+check "nested dist/ inside the kept action ref is not pruned" \
+  test -f "$ACT_NEW/dist/index.js"
+
+echo
 echo "== runner diagnostic logs =="
 
 DIAG_ROOT="$WORK/diag"
@@ -164,6 +228,13 @@ check "the guest cleaner takes the work and diagnostics directories" \
   grep -q 'work_dir="\$3"' "$CLEANER"
 check "the guest cleaner never deletes a directory through find -delete" \
   bash -c "! grep -E 'find .*-delete' '$CLEANER' | grep -qv -- '-type'"
+# shellcheck disable=SC2016
+check "the guest cleaner prunes tool caches at a fixed version depth" \
+  grep -q 'mindepth "$pkg_depth"' "$CLEANER"
+check "the guest cleaner no longer walks every nested cache directory" \
+  bash -c "! grep -E 'find \"\\\$base\" -depth' '$CLEANER'"
+check "the guest cleaner also prunes /opt/hostedtoolcache" \
+  grep -q '/opt/hostedtoolcache' "$CLEANER"
 
 echo
 echo "== analyzer output =="
@@ -272,6 +343,13 @@ done
 
 GUEST_WORK="$WORK/guest/_work"
 mkdir -p "$GUEST_WORK/old-repo/old-repo" "$GUEST_WORK/new-repo/new-repo" "$GUEST_WORK/_temp/old" "$GUEST_WORK/_diag"
+mkdir -p "$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64"/{bin,lib/server,conf}
+echo x >"$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64/bin/java"
+echo x >"$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64/lib/server/libjvm.so"
+echo x >"$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64/conf/logging.properties"
+touch "$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64.complete"
+find "$GUEST_WORK/_tool" -exec touch -d '2026-07-01' {} +
+touch "$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101"
 touch "$GUEST_WORK/old-repo/old-repo/file" "$GUEST_WORK/new-repo/new-repo/file"
 touch "$GUEST_WORK/_temp/old/recent" "$GUEST_WORK/_diag/worker.log"
 age_days 5 "$GUEST_WORK/old-repo/old-repo/file" "$GUEST_WORK/old-repo/old-repo" "$GUEST_WORK/old-repo" "$GUEST_WORK/_temp/old"
@@ -287,6 +365,10 @@ check "the guest cleaner keeps a fresh workspace" test -d "$GUEST_WORK/new-repo"
 check "the guest cleaner keeps a recent file in an old temp directory" \
   test -f "$GUEST_WORK/_temp/old/recent"
 check "the guest cleaner removes an old diagnostic log" test ! -f "$GUEST_WORK/_diag/worker.log"
+check "the guest cleaner keeps nested JDK bin/ inside the version dir" \
+  test -f "$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64/bin/java"
+check "the guest cleaner keeps the JDK .complete marker with its tree" \
+  test -f "$GUEST_WORK/_tool/Java_Temurin-Hotspot_jdk/17.0.20-101/x64.complete"
 
 echo
 printf 'passed: %s   failed: %s\n' "$PASSED" "$FAILED"

@@ -208,7 +208,7 @@ preflight() {
   source /etc/os-release
   [[ "${ID:-}" == ubuntu ]] || die "This script supports Ubuntu; detected ${ID:-unknown}."
   command -v systemctl >/dev/null || die "systemd is required."
-  command -v docker >/dev/null || die "Docker is not installed. Install/configure it first; this script will not alter it."
+  command -v docker >/dev/null || die "Docker is not installed. Container jobs need a working Docker daemon; install/configure it first. This script will not alter it."
   systemctl is-active --quiet docker || die "Docker exists but is not active. Start it yourself before provisioning."
   docker info >/dev/null 2>&1 || die "The existing Docker daemon is not usable by root."
   case "$(dpkg --print-architecture)" in amd64|arm64) : ;; *) die "Only amd64 and arm64 are supported." ;; esac
@@ -423,8 +423,14 @@ install_github_runner() {
   [[ "$replace" != 1 ]] || args+=(--replace)
   (cd "$GITHUB_DIR" && runuser -u "$RUNNER_USER" -- ./config.sh "${args[@]}")
   token=""
-  (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER" && ./svc.sh start)
+  (cd "$GITHUB_DIR" && ./svc.sh install "$RUNNER_USER")
   service="$(cat "$GITHUB_DIR/.service")"
+  install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
+  install -d -m 0755 "/etc/systemd/system/${service}.d"
+  printf '%s\n' '[Service]' 'Environment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache' \
+    >"/etc/systemd/system/${service}.d/tool-cache.conf"
+  systemctl daemon-reload
+  (cd "$GITHUB_DIR" && ./svc.sh start)
   systemctl is-active --quiet "$service" || die "GitHub runner service failed to start."
   write_state
   log "🐈✨ $RUNNER_NAME joined GitHub organization $ORG / $RUNNER_GROUP."

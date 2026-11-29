@@ -65,6 +65,92 @@ Cleanup requires the matching provider token and settings. It removes the
 managed service, files, and remote runner registration, but retains the Linux
 user and leaves Docker untouched.
 
+`cakecat-madeira` (and any other potato named from the cake menu) is kept for
+light jobs that need no database or service containers. Target it with the
+existing `cakecat` label. Do not send container or database jobs there with
+bare `self-hosted` or `[self-hosted, Linux, X64]`.
+
+## Runner classes and Docker
+
+Every class that runs container jobs (`services:`, `container:`, `docker run`)
+needs a working Docker daemon. Seele and Topaz golden images install Docker
+inside the VMs. The potato provisioner refuses to run without an already-working
+host Docker daemon.
+
+`github-runner-r220-1` and `github-runner-r220-2` are **not managed by this
+repo**, have no Docker, and are retired. Do not register replacements under
+those names; provision a spare VPS with this repo instead.
+
+Prefer class labels over a bare `self-hosted` selector so jobs land on a
+machine that actually has the tools they need:
+
+```yaml
+runs-on: [self-hosted, Linux, X64, seele]      # general Incus VMs with Docker
+runs-on: [self-hosted, flutter]                # Flutter/Android class
+runs-on: [self-hosted, Linux, X64, cakecat]    # potato, light no-DB jobs only
+```
+
+## CI services are containers, not host packages
+
+Runner setup does not install or configure a host Postgres, on any class.
+CI jobs that need Postgres (or Redis, or similar) run a per-job container,
+published on loopback and a non-default port so they cannot collide with a
+leftover host cluster or with each other. The yukihime pattern:
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    ports:
+      - '127.0.0.1:55432:5432'
+    env:
+      POSTGRES_PASSWORD: postgres
+steps:
+  - run: pg_isready -h 127.0.0.1 -p 55432
+```
+
+Leftover host clusters from earlier CI runs are detected and reported by
+`fix-runner-tools.sh`. Removing them is a manual step.
+
+GitHub's tool cache is pointed at `/opt/hostedtoolcache` (`RUNNER_TOOL_CACHE`)
+so work-directory cleanup cannot leave half-written trees under
+`/opt/actions-runner/_work/_tool`. Existing VMs pick this up on the next
+`fix-runner-tools.sh --apply` (the runner service must be restarted afterwards
+for the environment variable to take effect). Daily and on-demand cleanup prune
+both locations, and only at the real version directory: `_tool/<name>/<version>`
+and `_actions/<owner>/<repo>/<ref>`. Nested files inside a kept version, and
+that version's `.complete` marker, are never deleted on their own.
+
+## Repairing tool caches
+
+`fix-runner-tools.sh` is an idempotent maintenance helper. Dry-run is the
+default: it prints every path it would delete and changes nothing until
+`--apply`. It never touches runner registration or credentials.
+
+```bash
+sudo ./fix-runner-tools.sh
+sudo ./fix-runner-tools.sh --apply
+sudo ./fix-runner-tools.sh --vm selee-trotter-01 --apply
+sudo ./fix-runner-tools.sh --local
+```
+
+On each target it:
+
+- validates cached JDKs (`bin/java -version`), plus Node, Go and Flutter
+  trees, and removes a broken tree together with its `.complete` marker
+- reports root disk usage
+- clears the Android SDK download cache and half-installed or broken
+  `platform-tools`
+- reports stray host Postgres clusters (`pg_lsclusters`, `ss -ltnp`) without
+  starting, stopping, or configuring them
+- reports host drift (userns sysctl, a `sumomo` user, PHP alternatives,
+  dummy interfaces) and Docker containers older than 24 hours
+- with `--apply`, installs the fixed `/usr/local/sbin/runner-daily-cleanup`
+  on VMs that already have the daily timer, and a `RUNNER_TOOL_CACHE`
+  systemd drop-in (no runner restart)
+
+An active `Runner.Worker` skips deletions on that target.
+
 ## On-demand disk cleanup
 
 `cleanup-runner-disks.sh` reclaims disposable runner data without changing
@@ -88,9 +174,12 @@ a job today keeps a fresh timestamp while the checkouts underneath it are still
 weeks old. Old checkouts of an actively used repository are therefore removed
 as well. Downloaded Actions and runner-tool versions are kept by default, but a
 version that has not been used for 30 days is pruned while the newest version
-of each package is always retained. GitHub runners keep their workspaces in
-`/opt/actions-runner/_work`, Forgejo runners in `/home/runner/work`; both are
-covered.
+of each package is always retained. Pruning only considers the version
+directory (`_tool/<name>/<version>`, `_actions/<owner>/<repo>/<ref>`, and
+`/opt/hostedtoolcache/<name>/<version>`), so a kept JDK is never gutted from
+the inside while its `.complete` marker stays behind. GitHub runners keep their
+workspaces in `/opt/actions-runner/_work`, Forgejo runners in
+`/home/runner/work`; both are covered.
 
 `--aggressive` additionally removes all unused images/build cache and reusable
 GitHub Actions/tool caches. Docker volumes are not pruned by default; add the
@@ -258,8 +347,9 @@ disk accounting calls are not needed.
   available. Otherwise a non-destructive loop-backed Btrfs pool is created, with
   loop-backed LVM-thin as the fallback.
 - `seele-base`, an Ubuntu 24.04 VM with Docker, build tools, `sudo`, and a `runner`
-  user that has passwordless sudo and Docker access. The golden VM also carries
-  persistent guest swap and a daily cleanup timer, so every clone inherits both.
+  user that has passwordless sudo and Docker access. Host Postgres is not
+  installed. The golden VM also carries persistent guest swap, `/opt/hostedtoolcache`,
+  and a daily cleanup timer, so every clone inherits them.
 - The stopped snapshot `seele-base/golden-v1`.
 - The requested runner VMs, registered with GitHub's `Default` group or the
   selected Forgejo scope and managed by systemd.
@@ -677,22 +767,24 @@ systemd timer makes the 14-day auto-removal self-healing.
 
 ## Workflow
 
-The standard labels are retained, so the requested minimal selector works:
+Prefer a class label so jobs do not land on the potato or on a retired host.
+Bare `self-hosted` still matches every runner GitHub knows about, including
+`cakecat-madeira` (light no-DB jobs only) until those hosts are removed from
+the Default group:
 
 ```yaml
 jobs:
   build:
-    runs-on: self-hosted
+    runs-on: [self-hosted, Linux, X64, seele]
     steps:
       - uses: actions/checkout@v4
       - run: docker version
 ```
 
-With more self-hosted fleets, prefer a narrower selector to avoid sending a job to
-the wrong machine:
+Light potato jobs that need no database or service containers:
 
 ```yaml
-runs-on: [self-hosted, Linux, X64, seele]
+runs-on: [self-hosted, Linux, X64, cakecat]
 ```
 
 ## Safe migration from the partial old setup

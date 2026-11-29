@@ -820,6 +820,9 @@ if ! apt_run "$force4" update; then
   force4=1
 fi
 
+# Host Postgres is intentionally omitted: CI jobs run Postgres as a per-job
+# container. The golden image only ships Docker, build tools, sudo, and a
+# runner user.
 packages=(build-essential ca-certificates cloud-guest-utils curl docker.io docker-compose-v2 git jq libicu-dev libkrb5-3 libssl-dev
           pkg-config rsync sudo tar unzip xz-utils zip zlib1g)
 if ! apt_run "$force4" install -y --no-install-recommends "${packages[@]}"; then
@@ -838,6 +841,7 @@ printf 'runner ALL=(ALL) NOPASSWD:ALL\n' >/etc/sudoers.d/90-runner
 visudo -cf /etc/sudoers.d/90-runner
 systemctl enable --now docker
 install -d -o runner -g runner -m 0755 /opt/actions-runner
+install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
 
 if [[ "${GUEST_SWAP_SIZE:-1G}" != 0 ]]; then
   swapfile=/swapfile
@@ -925,11 +929,40 @@ clean_temp() {
   rm -f -- "$old_dirs"
 }
 
+# A cached tool/action version is stale when the version directory itself
+# (or its .last-used marker) has not been touched recently. Nested archive
+# mtimes are ignored so a JDK is never gutted from the inside.
+cache_version_is_stale() {
+  local dir="$1" age_days="$2"
+  [[ -d "$dir" ]] || return 1
+  if [[ -e "$dir/.last-used" ]]; then
+    find "$dir/.last-used" -newermt "-${age_days} days" -print -quit 2>/dev/null \
+      | grep -q . && return 1
+    return 0
+  fi
+  find "$dir" -maxdepth 0 -newermt "-${age_days} days" -print -quit 2>/dev/null \
+    | grep -q . && return 1
+  return 0
+}
+
+remove_cache_version() {
+  local dir="$1"
+  rm -rf -- "$dir"
+  rm -f -- "${dir}.complete"
+}
+
 # Drop downloaded action and runner-tool versions that have not been used for
 # a while. The newest version of each package is always kept.
+# Only the real version level is considered:
+#   _tool/<name>/<version>   and   /opt/hostedtoolcache/<name>/<version>
+#   _actions/<owner>/<repo>/<ref>
+# Keep in sync with clean_cache_versions in cleanup-runner-disks.sh.
 clean_cache_versions() {
-  local base="$1" age_days="$2" pkg dir newest
+  local base="$1" age_days="$2" pkg dir newest pkg_depth=1
   [[ -d "$base" ]] || return 0
+  case "$(basename -- "$base")" in
+    _actions) pkg_depth=2 ;;
+  esac
   while IFS= read -r -d '' pkg; do
     local -a versions=()
     while IFS= read -r -d '' dir; do
@@ -943,11 +976,11 @@ clean_cache_versions() {
       fi
     done
     for dir in "${versions[@]}"; do
-      if [[ "$dir" != "$newest" ]] && workspace_is_stale "$dir" "$age_days"; then
-        rm -rf -- "$dir"
+      if [[ "$dir" != "$newest" ]] && cache_version_is_stale "$dir" "$age_days"; then
+        remove_cache_version "$dir"
       fi
     done
-  done < <(find "$base" -depth -mindepth 1 -type d -print0)
+  done < <(find "$base" -mindepth "$pkg_depth" -maxdepth "$pkg_depth" -type d -print0)
 }
 
 # Remove stale job workspaces but preserve downloaded actions and tools.
@@ -959,6 +992,7 @@ for root in /opt/actions-runner/_work /home/runner/work; do
   clean_cache_versions "${root}/_actions" 30
   clean_cache_versions "${root}/_tool" 30
 done
+clean_cache_versions /opt/hostedtoolcache 30
 
 # Runner diagnostic logs are never pruned by the runner itself.
 if [[ -d /opt/actions-runner/_diag ]]; then
@@ -1341,8 +1375,14 @@ args=(--unattended --url "https://github.com/$ORG" --token "$token" --name "$VM_
 [[ "$REPLACE" != 1 ]] || args+=(--replace)
 runuser -u runner -- ./config.sh "${args[@]}"
 ./svc.sh install runner
+service="$(cat .service)"
+install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
+install -d -m 0755 "/etc/systemd/system/${service}.d"
+printf '%s\n' '[Service]' 'Environment=RUNNER_TOOL_CACHE=/opt/hostedtoolcache' \
+  >"/etc/systemd/system/${service}.d/tool-cache.conf"
+systemctl daemon-reload
 ./svc.sh start
-systemctl is-active --quiet "$(cat .service)"
+systemctl is-active --quiet "$service"
 GUEST
   chmod 700 "$TEMP_DIR/runner-install.sh"
 }

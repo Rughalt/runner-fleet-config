@@ -23,6 +23,7 @@ readonly POTATO_GITHUB_DIR=/opt/actions-runner
 readonly POTATO_FORGEJO_CONFIG=/etc/forgejo-runner/runner-config.yml
 readonly GITHUB_WORK_DIR=/opt/actions-runner/_work
 readonly GITHUB_DIAG_DIR=/opt/actions-runner/_diag
+readonly GITHUB_TOOL_CACHE=/opt/hostedtoolcache
 readonly FORGEJO_WORK_DIR=/home/runner/work
 readonly FORGEJO_SERVICE=forgejo-runner.service
 
@@ -205,16 +206,52 @@ clean_temp() {
   rm -f -- "$old_dirs"
 }
 
+# A cached tool/action version is stale when the version directory itself
+# (or its .last-used marker) has not been touched recently. Nested files are
+# ignored: extracted archives keep original mtimes, so looking inside a JDK
+# would treat bin/ and lib/ as unused even on a fresh cache hit.
+cache_version_is_stale() {
+  local dir="$1" age_days="$2"
+  [[ -d "$dir" ]] || return 1
+  if [[ -e "$dir/.last-used" ]]; then
+    find "$dir/.last-used" -newermt "-${age_days} days" -print -quit 2>/dev/null \
+      | grep -q . && return 1
+    return 0
+  fi
+  find "$dir" -maxdepth 0 -newermt "-${age_days} days" -print -quit 2>/dev/null \
+    | grep -q . && return 1
+  return 0
+}
+
+# Remove one version directory and any leftover .complete marker. The Actions
+# tool cache stores <arch>.complete as a sibling of <arch>/ inside the version
+# directory, so rm -rf of the version tree takes those with it. Also drop a
+# sibling <version>.complete in case one exists next to the version dir.
+remove_cache_version() {
+  local dir="$1"
+  rm -rf -- "$dir"
+  rm -f -- "${dir}.complete"
+}
+
 # Drop downloaded action and runner-tool versions that have not been used for
 # a while. The newest version of each package is always kept so a job can
 # still find its tool without a re-download.
+#
+# Only the real version level is considered:
+#   _tool/<name>/<version>   and   /opt/hostedtoolcache/<name>/<version>
+#   _actions/<owner>/<repo>/<ref>
+# Nested directories inside a kept version (JDK bin/lib, action dist/, ...)
+# are never pruned individually, so a .complete marker cannot outlive its tree.
 clean_cache_versions() {
-  local base="$1" age_days="$2" aggressive="$3" pkg dir newest
+  local base="$1" age_days="$2" aggressive="$3" pkg dir newest pkg_depth=1
   [[ -d "$base" ]] || return 0
   if [[ "$aggressive" == 1 ]]; then
     find "$base" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
     return 0
   fi
+  case "$(basename -- "$base")" in
+    _actions) pkg_depth=2 ;;
+  esac
   while IFS= read -r -d '' pkg; do
     local -a versions=()
     while IFS= read -r -d '' dir; do
@@ -228,11 +265,11 @@ clean_cache_versions() {
       fi
     done
     for dir in "${versions[@]}"; do
-      if [[ "$dir" != "$newest" ]] && workspace_is_stale "$dir" "$age_days"; then
-        rm -rf -- "$dir"
+      if [[ "$dir" != "$newest" ]] && cache_version_is_stale "$dir" "$age_days"; then
+        remove_cache_version "$dir"
       fi
     done
-  done < <(find "$base" -depth -mindepth 1 -type d -print0)
+  done < <(find "$base" -mindepth "$pkg_depth" -maxdepth "$pkg_depth" -type d -print0)
 }
 
 # Remove runner diagnostic logs. The runner never prunes them by itself.
@@ -298,6 +335,7 @@ clean_workspaces "$work_dir" "$age_days" "$aggressive"
 clean_temp "${work_dir}/_temp" "$age_days" "$aggressive"
 clean_cache_versions "${work_dir}/_actions" "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_cache_versions "${work_dir}/_tool" "$CACHE_MAX_AGE_DAYS" "$aggressive"
+clean_cache_versions /opt/hostedtoolcache "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_diag_logs "$diag_dir" "$DIAG_MAX_AGE_DAYS" "$aggressive"
 
 if command -v go >/dev/null 2>&1; then
@@ -1132,6 +1170,7 @@ cleanup_local() {
     clean_temp "${work_root}/_temp" "$WORKSPACE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_cache_versions "${work_root}/_actions" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_cache_versions "${work_root}/_tool" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
+    clean_cache_versions "$GITHUB_TOOL_CACHE" "$CACHE_MAX_AGE_DAYS" "$AGGRESSIVE"
     clean_diag_logs "$diag_root" "$DIAG_MAX_AGE_DAYS" "$AGGRESSIVE"
     if command -v go >/dev/null 2>&1; then
       runuser -u "$user" -- go clean -cache -testcache || true
