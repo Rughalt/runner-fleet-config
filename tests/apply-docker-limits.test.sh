@@ -232,10 +232,10 @@ INSTALL_DAILY_CLEANUP=0
 apply_docker_limits_on_host >/dev/null
 check "job-cleanup is installed on the fake guest" \
   test -x "$WORK/guest/usr/local/sbin/runner-job-cleanup.sh"
-check "the legacy hook file is removed on apply" \
-  test ! -e "$WORK/guest/usr/local/sbin/runner-job-cleanup"
+check "the legacy hook file is kept until the runner restarts" \
+  test -e "$WORK/guest/usr/local/sbin/runner-job-cleanup"
 check "idle unit ExecStart uses the .sh hook" \
-  grep -q 'ExecStart=/usr/local/sbin/runner-job-cleanup.sh --if-idle' \
+  grep -q '^ExecStart=/usr/local/sbin/runner-job-cleanup.sh --if-idle' \
     "$WORK/guest/etc/systemd/system/runner-idle-cleanup.service"
 check "daemon.json is created when missing" \
   jq -e '.builder.gc.enabled == true' "$WORK/guest/etc/docker/daemon.json"
@@ -271,13 +271,62 @@ FAIL_TREE="$WORK/restart-fail"
 mkdir -p "$FAIL_TREE/etc/docker"
 printf '%s\n' '{"log-level":"warn"}' >"$FAIL_TREE/etc/docker/daemon.json"
 touch "$FAIL_TREE/docker-restart-fail"
+: >"$FAIL_TREE/systemctl.log"
 APPLY_DOCKER_LIMITS_ROOT="$FAIL_TREE"
 DRY_RUN=0
 merge_daemon_json >/dev/null
-maybe_restart_docker 1 >/dev/null
+maybe_restart_docker 1 >/dev/null || true
 check "a failed docker restart restores the previous daemon.json" \
   jq -e '.["log-level"] == "warn" and (.builder | not)' \
     "$FAIL_TREE/etc/docker/daemon.json"
+check "a persistent docker restart failure calls reset-failed" \
+  grep -q 'reset-failed docker.service' "$FAIL_TREE/systemctl.log"
+check "a persistent docker restart failure retries restart" \
+  bash -c 'test "$(grep -c "restart docker.service" "$1")" -eq 2' _ "$FAIL_TREE/systemctl.log"
+
+RETRY_TREE="$WORK/restart-retry"
+mkdir -p "$RETRY_TREE/etc/docker"
+printf '%s\n' '{"log-level":"warn"}' >"$RETRY_TREE/etc/docker/daemon.json"
+touch "$RETRY_TREE/docker-restart-fail-once"
+: >"$RETRY_TREE/systemctl.log"
+APPLY_DOCKER_LIMITS_ROOT="$RETRY_TREE"
+DRY_RUN=0
+merge_daemon_json >/dev/null
+maybe_restart_docker 1 >/dev/null
+check "a recovered docker restart calls restart twice" \
+  bash -c 'test "$(grep -c "restart docker.service" "$1")" -eq 2' _ "$RETRY_TREE/systemctl.log"
+check "a recovered docker restart calls reset-failed" \
+  grep -q 'reset-failed docker.service' "$RETRY_TREE/systemctl.log"
+check "a recovered docker restart restores the previous daemon.json" \
+  jq -e '.["log-level"] == "warn" and (.builder | not)' \
+    "$RETRY_TREE/etc/docker/daemon.json"
+
+IDLE_TREE="$WORK/guest-idle"
+mkdir -p "$IDLE_TREE/opt/actions-runner" "$IDLE_TREE/usr/local/sbin"
+touch "$IDLE_TREE/opt/actions-runner/.runner"
+touch "$IDLE_TREE/usr/local/sbin/runner-job-cleanup"
+chmod 0755 "$IDLE_TREE/usr/local/sbin/runner-job-cleanup"
+printf 'LANG=C\n' >"$IDLE_TREE/opt/actions-runner/.env"
+printf 'actions.runner.service\n' >"$IDLE_TREE/opt/actions-runner/.service"
+APPLY_DOCKER_LIMITS_ROOT="$IDLE_TREE"
+DRY_RUN=0
+# shellcheck disable=SC2034
+INSTALL_DAILY_CLEANUP=0
+apply_docker_limits_on_host >/dev/null
+check "the legacy hook file is removed after a successful runner restart" \
+  test ! -e "$IDLE_TREE/usr/local/sbin/runner-job-cleanup"
+
+NORUNNER_TREE="$WORK/no-runner"
+mkdir -p "$NORUNNER_TREE/usr/local/sbin"
+touch "$NORUNNER_TREE/usr/local/sbin/runner-job-cleanup"
+chmod 0755 "$NORUNNER_TREE/usr/local/sbin/runner-job-cleanup"
+APPLY_DOCKER_LIMITS_ROOT="$NORUNNER_TREE"
+DRY_RUN=0
+# shellcheck disable=SC2034
+INSTALL_DAILY_CLEANUP=0
+apply_docker_limits_on_host >/dev/null
+check "the legacy hook file is removed when no GitHub runner is present" \
+  test ! -e "$NORUNNER_TREE/usr/local/sbin/runner-job-cleanup"
 
 # Sourced helpers read this global (shellcheck cannot see that from here).
 # shellcheck disable=SC2034

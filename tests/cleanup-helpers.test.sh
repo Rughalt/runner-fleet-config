@@ -276,6 +276,18 @@ clean_sized_cache "$DIR_SIZE" 30 500
 check "size cap evicts a whole old directory, not files inside a kept one" \
   bash -c 'test ! -d "$1/olddir" && test -f "$1/newdir/b.bin"' _ "$DIR_SIZE"
 
+ACTCACHE="$WORK/home/runner/.cache/actcache"
+mkdir -p "$ACTCACHE/cache/aa/oldblob" "$ACTCACHE/cache/bb/newblob"
+printf 'old' >"$ACTCACHE/cache/aa/oldblob/data"
+printf 'new' >"$ACTCACHE/cache/bb/newblob/data"
+printf 'db' >"$ACTCACHE/cache.db"
+age_days 10 "$ACTCACHE/cache/aa/oldblob" "$ACTCACHE/cache/aa/oldblob/data" "$ACTCACHE/cache.db"
+clean_sized_cache "$ACTCACHE" 7 0
+check "actcache evicts a stale cache/*/* blob" test ! -d "$ACTCACHE/cache/aa/oldblob"
+check "actcache keeps a recent cache/*/* blob" test -d "$ACTCACHE/cache/bb/newblob"
+check "actcache does not delete the whole cache/ folder" test -d "$ACTCACHE/cache"
+check "actcache never deletes cache.db" test -f "$ACTCACHE/cache.db"
+
 echo
 echo "== generated guest scripts =="
 

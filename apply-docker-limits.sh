@@ -20,6 +20,7 @@ readonly GITHUB_RUNNER_DIR=/opt/actions-runner
 readonly GITHUB_HOOK_KEY=ACTIONS_RUNNER_HOOK_JOB_COMPLETED
 FORGEJO_CACHE_DIR="${FORGEJO_CACHE_DIR:-/home/runner/.cache/actcache}"
 DAEMON_JSON_PREV=""
+DOCKER_RESTART_FAILED=0
 readonly BUILDER_KEEP_STORAGE=2GB
 readonly DAEMON_KEEP_STORAGE=5GB
 readonly LOG_MAX_SIZE=10m
@@ -67,8 +68,14 @@ limits_path() {
 limits_systemctl() {
   if [[ -n "${APPLY_DOCKER_LIMITS_ROOT:-}" ]]; then
     printf 'systemctl %s\n' "$*" >>"$(limits_path /systemctl.log)"
-    if [[ -e "$(limits_path /docker-restart-fail)" && "$*" == "restart docker.service" ]]; then
-      return 1
+    if [[ "$*" == "restart docker.service" ]]; then
+      if [[ -e "$(limits_path /docker-restart-fail-once)" ]]; then
+        rm -f -- "$(limits_path /docker-restart-fail-once)"
+        return 1
+      fi
+      if [[ -e "$(limits_path /docker-restart-fail)" ]]; then
+        return 1
+      fi
     fi
     case "$*" in
       "is-active "*|"is-enabled "*) return 1 ;;
@@ -193,12 +200,10 @@ write_job_cleanup_script() {
 }
 
 install_job_cleanup() {
-  local dest src legacy
+  local dest src
   dest="$(limits_path "$JOB_CLEANUP_PATH")"
-  legacy="$(limits_path "$LEGACY_JOB_CLEANUP_PATH")"
   if [[ "$DRY_RUN" == 1 ]]; then
     note "would install $JOB_CLEANUP_PATH (container prune, dangling images, builder --keep-storage $BUILDER_KEEP_STORAGE; no volumes)"
-    [[ -e "$legacy" ]] && note "would remove legacy $LEGACY_JOB_CLEANUP_PATH"
     return 0
   fi
   install -d -m 0755 "$(dirname -- "$dest")"
@@ -206,11 +211,22 @@ install_job_cleanup() {
   job_cleanup_body >"$src"
   chmod 0755 "$src"
   mv -f "$src" "$dest"
-  if [[ -e "$legacy" ]]; then
-    rm -f -- "$legacy"
-    note "removed legacy $LEGACY_JOB_CLEANUP_PATH"
-  fi
   note "installed $JOB_CLEANUP_PATH"
+}
+
+# The running GitHub listener still has the old hook path until it restarts.
+# Leave the extensionless file until that restart succeeds, or until no
+# GitHub runner is present to load it.
+remove_legacy_job_cleanup() {
+  local legacy
+  legacy="$(limits_path "$LEGACY_JOB_CLEANUP_PATH")"
+  [[ -e "$legacy" ]] || return 0
+  if [[ "$DRY_RUN" == 1 ]]; then
+    note "would remove legacy $LEGACY_JOB_CLEANUP_PATH"
+    return 0
+  fi
+  rm -f -- "$legacy"
+  note "removed legacy $LEGACY_JOB_CLEANUP_PATH"
 }
 
 # ---------------------------------------------------------------------------
@@ -306,11 +322,14 @@ merge_daemon_json() {
   return 0
 }
 
-# Potato: merge daemon.json always, but only bounce dockerd when no job is
-# running (Runner.Worker or containers). A live job on potato must not lose
-# its containers. Seele guests reboot after apply, so this is potato-only.
+# Restart dockerd when daemon.json changed and no job/containers are running.
+# Applies on potato and on Seele guests (guests are not rebooted after apply).
+# A live job must not lose its containers. If the first restart fails, restore
+# the previous daemon.json and try to start Docker again so it is not left
+# stopped.
 maybe_restart_docker() {
   local changed="$1"
+  DOCKER_RESTART_FAILED=0
   [[ "$changed" == 1 ]] || return 0
   if runner_job_is_running; then
     warn "daemon.json changed; Docker restart skipped because a runner job or containers are running. Limits apply on the next Docker restart."
@@ -330,10 +349,18 @@ maybe_restart_docker() {
       DAEMON_JSON_PREV=""
     fi
     note "restarted docker.service"
-  else
-    warn "docker.service restart failed; restoring the previous daemon.json"
-    restore_daemon_json
+    return 0
   fi
+  warn "docker.service restart failed; restoring the previous daemon.json"
+  restore_daemon_json
+  limits_systemctl reset-failed docker.service >/dev/null 2>&1 || true
+  if limits_systemctl restart docker.service; then
+    note "restarted docker.service with the restored daemon.json"
+    return 0
+  fi
+  warn "docker.service failed to start after restoring daemon.json; Docker may be stopped. Not restarting the runner service."
+  DOCKER_RESTART_FAILED=1
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -375,7 +402,7 @@ After=docker.service
 
 [Service]
 Type=oneshot
-  ExecStart=/usr/local/sbin/runner-job-cleanup.sh --if-idle
+ExecStart=/usr/local/sbin/runner-job-cleanup.sh --if-idle
 Nice=10
 IOSchedulingClass=idle
 UNIT
@@ -553,9 +580,13 @@ maybe_restart_github_runner() {
   github_runner_present || return 0
   service="$(cat "$(limits_path "$GITHUB_RUNNER_DIR/.service")" 2>/dev/null || true)"
   [[ -n "$service" ]] || return 0
+  if [[ "${DOCKER_RESTART_FAILED:-0}" == 1 ]]; then
+    warn "GitHub hook updated; runner restart skipped because docker.service is not running."
+    return 1
+  fi
   if runner_job_is_running; then
     warn "GitHub hook updated; runner restart skipped because a job is running. The hook applies on the next runner restart."
-    return 0
+    return 1
   fi
   if [[ "$DRY_RUN" == 1 ]]; then
     note "would restart $service so the job-completed hook is loaded"
@@ -563,9 +594,10 @@ maybe_restart_github_runner() {
   fi
   if limits_systemctl restart "$service"; then
     note "restarted $service"
-  else
-    warn "Could not restart $service; the hook applies on the next runner restart."
+    return 0
   fi
+  warn "Could not restart $service; the hook applies on the next runner restart."
+  return 1
 }
 
 forgejo_config_paths() {
@@ -625,9 +657,13 @@ maybe_restart_forgejo() {
   local changed="$1"
   [[ "$changed" == 1 ]] || return 0
   forgejo_runner_present || return 0
+  if [[ "${DOCKER_RESTART_FAILED:-0}" == 1 ]]; then
+    warn "Forgejo cache.dir updated; forgejo-runner restart skipped because docker.service is not running."
+    return 1
+  fi
   if runner_job_is_running; then
     warn "Forgejo cache.dir updated; forgejo-runner restart skipped because a job is running."
-    return 0
+    return 1
   fi
   if [[ "$DRY_RUN" == 1 ]]; then
     note "would restart forgejo-runner.service so cache.dir takes effect"
@@ -635,9 +671,10 @@ maybe_restart_forgejo() {
   fi
   if limits_systemctl restart forgejo-runner.service; then
     note "restarted forgejo-runner.service"
-  else
-    warn "Could not restart forgejo-runner.service; cache.dir applies on the next restart."
+    return 0
   fi
+  warn "Could not restart forgejo-runner.service; cache.dir applies on the next restart."
+  return 1
 }
 
 ensure_forgejo_cache_dir() {
@@ -664,7 +701,9 @@ ensure_forgejo_cache_dir() {
 # ---------------------------------------------------------------------------
 apply_docker_limits_on_host() {
   local daemon_changed=1 hook_changed=1 cache_changed=1 provider="" user home
+  local github_restarted=0
   DAEMON_JSON_PREV=""
+  DOCKER_RESTART_FAILED=0
   provider="$(potato_provider || true)"
   if [[ -z "${APPLY_DOCKER_LIMITS_ROOT:-}" && -s "$(limits_path "$POTATO_STATE")" ]] \
      && command -v jq >/dev/null 2>&1; then
@@ -680,7 +719,7 @@ apply_docker_limits_on_host() {
   if merge_daemon_json; then
     daemon_changed=0
   fi
-  maybe_restart_docker "$([[ $daemon_changed == 0 ]] && printf 1 || printf 0)"
+  maybe_restart_docker "$([[ $daemon_changed == 0 ]] && printf 1 || printf 0)" || true
   install_fstrim_timer
   install_idle_cleanup_units
   install_daily_cleanup
@@ -689,7 +728,11 @@ apply_docker_limits_on_host() {
     if merge_github_hook; then
       hook_changed=0
     fi
-    maybe_restart_github_runner "$([[ $hook_changed == 0 ]] && printf 1 || printf 0)"
+    if maybe_restart_github_runner "$([[ $hook_changed == 0 ]] && printf 1 || printf 0)"; then
+      github_restarted=1
+    fi
+  else
+    github_restarted=1
   fi
 
   if forgejo_runner_present || [[ "$provider" == forgejo ]]; then
@@ -698,7 +741,13 @@ apply_docker_limits_on_host() {
       cache_changed=0
     fi
     enable_idle_cleanup_timer
-    maybe_restart_forgejo "$([[ $cache_changed == 0 ]] && printf 1 || printf 0)"
+    maybe_restart_forgejo "$([[ $cache_changed == 0 ]] && printf 1 || printf 0)" || true
+  fi
+
+  if [[ "$github_restarted" == 1 ]]; then
+    remove_legacy_job_cleanup
+  elif [[ -e "$(limits_path "$LEGACY_JOB_CLEANUP_PATH")" ]]; then
+    warn "leaving $LEGACY_JOB_CLEANUP_PATH until the GitHub runner restarts successfully"
   fi
 }
 
@@ -726,12 +775,13 @@ write_guest_apply_script() {
     printf 'LOG_MAX_FILE=%q\n' "$LOG_MAX_FILE"
     printf 'POTATO_STATE=%q\n' "$POTATO_STATE"
     printf 'DAEMON_JSON_PREV=""\n'
+    printf 'DOCKER_RESTART_FAILED=0\n'
     declare -f log warn note die \
       limits_path limits_systemctl limits_docker_busy limits_runner_user \
       runner_job_is_running github_runner_present forgejo_runner_present \
       potato_provider job_cleanup_body install_job_cleanup \
-      validate_daemon_json_file restore_daemon_json merge_daemon_json \
-      maybe_restart_docker install_fstrim_timer write_unit_file \
+      remove_legacy_job_cleanup validate_daemon_json_file restore_daemon_json \
+      merge_daemon_json maybe_restart_docker install_fstrim_timer write_unit_file \
       install_idle_cleanup_units enable_idle_cleanup_timer install_daily_cleanup \
       upsert_env_key merge_github_hook maybe_restart_github_runner \
       forgejo_config_paths forgejo_cache_dir_is_ours merge_forgejo_cache_config \

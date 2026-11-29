@@ -323,10 +323,11 @@ clean_diag_logs() {
 }
 
 # Age-then-size cap for Forgejo/act cache trees. Evicts whole top-level
-# entries (directories or blob files) by newest mtime, oldest first. Never
-# deletes *.db, never deletes files inside a kept tree (git clones, action
-# trees). Sizes are computed once. A max_bytes of 0 means "age only".
-# Never follows mounts.
+# entries (directories or blob files) by newest mtime, oldest first. For a
+# root ending in /actcache, evict at cache/*/* (blob level) instead of the
+# whole cache/ folder. Never deletes *.db, never deletes files inside a
+# kept tree (git clones, action trees). Sizes are computed once. A
+# max_bytes of 0 means "age only". Never follows mounts.
 clean_sized_cache() {
   local root="$1" age_days="$2" max_bytes="$3"
   local entry name newest size used=0 now cutoff rec mtime rest
@@ -336,6 +337,7 @@ clean_sized_cache() {
   now="$(date +%s)"
   cutoff=$((now - age_days * 86400))
   ((cutoff > 0)) || cutoff=0
+  root="${root%/}"
 
   while IFS= read -r -d '' entry; do
     name="$(basename -- "$entry")"
@@ -354,7 +356,15 @@ clean_sized_cache() {
     [[ "$newest" =~ ^[0-9]+$ ]] || newest=0
     [[ "$size" =~ ^[0-9]+$ ]] || size=0
     keys+=("${newest}|${size}|${entry}")
-  done < <(find "$root" -xdev -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) -print0)
+  done < <(
+    if [[ "$root" == */actcache && -d "$root/cache" ]]; then
+      find "$root/cache" -xdev -mindepth 2 -maxdepth 2 \( -type d -o -type f -o -type l \) -print0
+      find "$root" -xdev -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) \
+        ! -name cache ! -name '*.db' -print0
+    else
+      find "$root" -xdev -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) -print0
+    fi
+  )
 
   for rec in "${keys[@]}"; do
     mtime="${rec%%|*}"
