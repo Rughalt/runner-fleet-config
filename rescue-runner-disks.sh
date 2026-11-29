@@ -597,8 +597,7 @@ attach_disk_image() {
     return 0
   fi
   if [[ "$APPLY" == 1 ]]; then
-    loop="$(losetup -f --show -P --discard "$image" 2>/dev/null \
-      || losetup -f --show -P "$image")" \
+    loop="$(losetup -f --show -P "$image")" \
       || die "Could not attach '$image' via losetup. Is the VM fully stopped?"
   else
     loop="$(losetup -f --show -r -P "$image")" \
@@ -667,8 +666,8 @@ try_mount_rw() {
 # (ext4 then FITRIM returns EROFS; xfs/btrfs refuse the remount). Umount first.
 mount_guest_rw() {
   local src="$1" dest="$2" opts
-  umount "$dest" 2>/dev/null || umount -l "$dest" \
-    || die "Could not unmount $dest after the read-only probe."
+  umount "$dest" \
+    || die "Could not unmount $dest after the read-only probe (refusing lazy umount)."
   try_mount_rw "$src" "$dest" \
     || die "Could not mount $src read-write at $dest after the read-only probe."
   opts="$(awk -v mp="$dest" '$2==mp {print $4}' /proc/mounts | tail -n1)"
@@ -924,6 +923,8 @@ rescue_vm() {
   rescue_guest_root "$MOUNTPOINT" "$vm"
 
   if [[ "$APPLY" == 1 ]]; then
+    # ext4 only exposes deleted blocks to FITRIM after the journal commits.
+    sync -f "$MOUNTPOINT" || warn "sync -f failed on $MOUNTPOINT; fstrim may not reclaim the deletions."
     if command -v fstrim >/dev/null 2>&1; then
       fstrim -v "$MOUNTPOINT" || warn "fstrim failed on $MOUNTPOINT; the sparse pool file may not shrink until the VM is trimmed later."
     else
@@ -945,19 +946,24 @@ rescue_vm() {
 }
 
 rescue_all_owned() {
-  local vm found=0 failed=0
+  local vm found=0 failed=0 rc
   local -a instances=()
   mapfile -t instances < <(discover_owned_runner_vms)
   for vm in "${instances[@]}"; do
     [[ -n "$vm" ]] || continue
     found=1
-    # Background subshell (not `if ( )`): a conditional would disable set -e
-    # inside rescue_vm. Each VM still gets its own EXIT trap for detach.
+    # Foreground subshell, not `if ( )` (that disables set -e) and not
+    # `( ) & wait` (SIGINT is ignored in the background; SIGTERM orphans it).
+    set +e
     (
+      set -e
       trap detach_disk EXIT
+      trap 'exit 143' TERM INT HUP
       rescue_vm "$vm"
-    ) &
-    if wait "$!"; then
+    )
+    rc=$?
+    set -e
+    if ((rc == 0)); then
       :
     else
       warn "Rescue of '$vm' failed."

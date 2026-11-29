@@ -409,8 +409,18 @@ check "dry-run losetup is read-only" grep -q 'losetup -f --show -r -P' "$SCRIPT_
 check "dry-run qemu-nbd is read-only" grep -q 'qemu-nbd --connect=.*--read-only' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check_not "apply does not remount rw onto a noload probe" \
   grep -qE 'mount -o remount' "$SCRIPT_DIR/rescue-runner-disks.sh"
-check "all-VM mode waits on a background subshell" \
+check_not "all-VM mode does not background the per-VM subshell" \
   grep -q 'wait "$!"' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "all-VM mode captures rc from a foreground subshell" \
+  grep -q 'rc=$?' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "apply losetup does not pass --discard" \
+  grep -qE 'losetup .*--discard' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "rescue_vm syncs the guest before fstrim" \
+  awk '/sync -f "\$MOUNTPOINT"/{s=NR} /fstrim -v "\$MOUNTPOINT"/{f=NR} END{exit !(s && f && s<f)}' \
+    "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "mount_guest_rw does not lazy-umount the RO probe" \
+  awk '/^mount_guest_rw\(\)/,/^}/ { if ($0 ~ /umount -l/) found=1 } END { exit !found }' \
+    "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "seele lock is held for the attach window" \
   grep -q '/run/lock/seele-runners.lock' "$SCRIPT_DIR/rescue-runner-disks.sh"
 
@@ -592,19 +602,19 @@ echo
 echo "== real ext4 loop end-to-end =="
 
 run_real_loop_e2e() {
-  local img="$WORK/real-guest.img" populate="$WORK/populate" vm=loop-vm
-  local mp guest_check
-  dd if=/dev/zero of="$img" bs=1M count=64 status=none
+  local img populate="$WORK/populate" vm=loop-vm
+  local mp guest_check before_kb after_kb dropped_kb file_kb=51200
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  dd if=/dev/zero of="$img" bs=1M count=128 status=none
   mkfs.ext4 -F -q "$img"
 
   mkdir -p "$populate"
   mount -o loop "$img" "$populate"
   make_guest "$populate"
+  dd if=/dev/urandom of="$populate/opt/actions-runner/_work/big.bin" \
+    bs=1M count=50 status=none
   umount "$populate"
-
-  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm"
-  cp -- "$img" "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
-  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
 
   guest_root_is_mounted() {
     local p="$1"
@@ -628,20 +638,28 @@ run_real_loop_e2e() {
   mount_guest_root() {
     _orig_mount_guest_root
     awk -v mp="$MOUNTPOINT" '$2==mp {print}' /proc/mounts >"$apply_mounts"
-    command fstrim -v "$MOUNTPOINT" | tee "$guest_fstrim"
   }
+  fstrim() { command fstrim "$@" | tee -a "$guest_fstrim"; }
 
   APPLY=1
   START_AFTER=0
   CURRENT_VM=""
   ATTACHED_LOOP=""
   MOUNTPOINT=""
+  before_kb="$(du -k "$img" | awk '{print $1}')"
   rescue_vm "$vm"
+  after_kb="$(du -k "$img" | awk '{print $1}')"
+  dropped_kb=$((before_kb - after_kb))
 
   check_not "apply mount lacks noload" grep -q noload "$apply_mounts"
   check_not "apply mount lacks norecovery" grep -q norecovery "$apply_mounts"
   check "apply mount is read-write" grep -q ' rw,' "$apply_mounts"
   check "fstrim -v succeeded on the loop-backed ext4 guest" test -s "$guest_fstrim"
+  if ((dropped_kb >= file_kb * 7 / 10)); then
+    pass "sync+fstrim dropped ${dropped_kb}KiB of ${file_kb}KiB from the image (${before_kb} -> ${after_kb})"
+  else
+    fail "sync+fstrim dropped ${dropped_kb}KiB of ${file_kb}KiB from the image (${before_kb} -> ${after_kb})"
+  fi
 
   check_eq "real loop e2e cleared ATTACHED_LOOP" "" "${ATTACHED_LOOP:-}"
   check_eq "real loop e2e cleared MOUNTPOINT" "" "${MOUNTPOINT:-}"
@@ -661,10 +679,113 @@ run_real_loop_e2e() {
   check "real loop e2e did not touch host _work bait" grep -qx HOSTKEEP "$HOST_BAIT/opt/actions-runner/_work/file"
   check "real loop e2e did not touch host home/work bait" grep -qx HOSTKEEP "$HOST_BAIT/home/runner/work/file"
   check "real loop e2e did not touch host apt bait" grep -qx HOSTKEEP "$HOST_BAIT/var/cache/apt/archives/pkg.deb"
+  unset -f fstrim
+}
+
+run_signal_interrupt_e2e() {
+  local sig="$1"
+  local vm="sig-${sig}-vm" img populate ready leader mp
+  local helper="$WORK/sig-${sig}-run.sh" log="$WORK/sig-${sig}.log"
+  local pidfile="$WORK/sig-${sig}.pid"
+  populate="$WORK/sig-${sig}-pop"
+  ready="$WORK/sig-${sig}.ready"
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm" "$populate"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  dd if=/dev/zero of="$img" bs=1M count=64 status=none
+  mkfs.ext4 -F -q "$img"
+  mount -o loop "$img" "$populate"
+  make_guest "$populate"
+  umount "$populate"
+  rm -f "$ready" "$pidfile"
+
+  cat >"$helper" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+shopt -s inherit_errexit
+printf '%s\n' "\$\$" >"$pidfile"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/rescue-runner-disks.sh"
+RESCUE_MOUNT_ROOT="$RESCUE_MOUNT_ROOT"
+INCUS_STORAGE_ROOT="$INCUS_STORAGE_ROOT"
+INCUS_DISKS_DIR="$INCUS_DISKS_DIR"
+APPLY=1
+START_AFTER=0
+trap detach_disk EXIT
+trap 'exit 143' TERM INT
+assert_owned_runner_vm() { return 0; }
+vm_state() { printf 'STOPPED\\n'; }
+find_vm_pool() { printf 'seele-cow\\n'; }
+storage_driver() { printf 'dir\\n'; }
+print_host_df() { return 0; }
+print_pool_backing_usage() { return 0; }
+trim_pool_and_report() { return 0; }
+discover_owned_runner_vms() { printf '%s\\n' "$vm"; }
+rescue_guest_root() {
+  printf 'ready\\n' >"$ready"
+  sleep 60
+}
+rescue_all_owned
+EOF
+  chmod +x "$helper"
+
+  # Reset SIGINT to default before exec: a bash \`&\` child inherits SIG_IGN
+  # and a non-interactive shell cannot un-ignore it.
+  python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+os.setsid()
+os.execv("/bin/bash", ["bash", sys.argv[1]])' "$helper" >"$log" 2>&1 &
+  for _ in $(seq 1 80); do
+    [[ -f "$ready" && -s "$pidfile" ]] && break
+    sleep 0.25
+  done
+  leader="$(cat "$pidfile" 2>/dev/null || true)"
+  if [[ ! -f "$ready" || -z "$leader" ]]; then
+    [[ -n "$leader" ]] && { kill -KILL -"$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true; }
+    fail "all-VM SIG${sig}: guest cleanup never became ready ($(tail -n 8 "$log" 2>/dev/null))"
+    return 0
+  fi
+  kill -s "$sig" -- -"$leader" 2>/dev/null || kill -s "$sig" "$leader" 2>/dev/null || true
+  for _ in $(seq 1 40); do
+    kill -0 "$leader" 2>/dev/null || break
+    sleep 0.25
+  done
+  if kill -0 "$leader" 2>/dev/null; then
+    kill -KILL -"$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true
+    fail "all-VM SIG${sig}: helper process still running after the signal"
+  else
+    pass "all-VM SIG${sig}: helper process exited"
+  fi
+  sleep 0.5
+  mp="$(rescue_mountpoint_for "$vm")"
+  if grep -q " $mp " /proc/mounts 2>/dev/null; then
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+    fail "all-VM SIG${sig}: leftover mount $mp"
+  else
+    pass "all-VM SIG${sig}: no leftover mount"
+  fi
+  local loops
+  loops="$(losetup -j "$img" 2>/dev/null || true)"
+  if [[ -n "$loops" ]]; then
+    local loopdev
+    loopdev="$(awk -F: 'NR==1 {print $1}' <<<"$loops")"
+    [[ -n "$loopdev" ]] && losetup -d "$loopdev" 2>/dev/null || true
+    fail "all-VM SIG${sig}: leftover loop $loops"
+  else
+    pass "all-VM SIG${sig}: no leftover loop"
+  fi
 }
 
 if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1; then
   run_real_loop_e2e
+  echo
+  echo "== all-VM SIGTERM/SIGINT leave no attach =="
+  if command -v python3 >/dev/null 2>&1; then
+    run_signal_interrupt_e2e TERM
+    run_signal_interrupt_e2e INT
+  else
+    pass "signal e2e skipped (python3 not available)"
+  fi
 else
   pass "real loop e2e skipped (need root, losetup, mkfs.ext4); stubbed e2e still ran"
 fi
