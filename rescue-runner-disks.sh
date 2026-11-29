@@ -470,15 +470,75 @@ find_free_nbd() {
   return 1
 }
 
-wait_for_partitions() {
-  local parent="$1" i
-  for i in $(seq 1 20); do
-    if lsblk -ln -p -o NAME,TYPE "$parent" 2>/dev/null | awk '$2=="part"{found=1} END{exit !found}'; then
-      return 0
-    fi
-    sleep 0.25
+# Overridable so tests can inject late-appearing partition nodes.
+# Use -nrpo, not the quoted -P pairs: FSTYPE="ext4" contains the substring
+# TYPE="ext4", which breaks parsers that look for TYPE=.
+lsblk_disk_rows() {
+  lsblk -nrpo NAME,FSTYPE,LABEL "$1" 2>/dev/null || true
+}
+
+lsblk_has_child_rows() {
+  local parent="$1" name
+  while read -r name _; do
+    [[ -n "$name" && "$name" != "$parent" ]] && return 0
   done
-  return 0
+  return 1
+}
+
+settle_udev() {
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=5 >/dev/null 2>&1 || true
+  fi
+}
+
+refresh_partition_table() {
+  local parent="$1"
+  settle_udev
+  if command -v partx >/dev/null 2>&1; then
+    partx -u "$parent" >/dev/null 2>&1 || partx -a "$parent" >/dev/null 2>&1 || true
+  elif command -v partprobe >/dev/null 2>&1; then
+    partprobe "$parent" >/dev/null 2>&1 || true
+  fi
+  settle_udev
+}
+
+partition_nodes_exist() {
+  local parent="$1" base
+  base="$(basename "$parent")"
+  lsblk_disk_rows "$parent" | lsblk_has_child_rows "$parent" && return 0
+  if compgen -G "/dev/${base}p*" >/dev/null 2>&1 \
+     || compgen -G "/dev/mapper/${base}p*" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+wait_for_partitions() {
+  local parent="$1" i pttype
+  [[ -n "$parent" ]] || return 1
+  refresh_partition_table "$parent"
+  for i in $(seq 1 40); do
+    partition_nodes_exist "$parent" && return 0
+    # After settle, an unpartitioned filesystem has no PTTYPE. A GPT disk
+    # whose p* nodes are late still has PTTYPE and must keep waiting.
+    if ((i == 5)); then
+      pttype="$(blkid -o value -s PTTYPE "$parent" 2>/dev/null || true)"
+      if [[ -z "$pttype" ]]; then
+        return 1
+      fi
+    fi
+    sleep 0.1
+    if ((i % 5 == 0)); then
+      refresh_partition_table "$parent"
+    fi
+  done
+  if [[ -b "$parent" ]] && command -v kpartx >/dev/null 2>&1; then
+    if kpartx -a -s "$parent" >/dev/null 2>&1; then
+      ATTACHED_KPARTX="${ATTACHED_KPARTX:-$parent}"
+    fi
+  fi
+  refresh_partition_table "$parent"
+  partition_nodes_exist "$parent"
 }
 
 disk_is_held() {
@@ -552,7 +612,7 @@ attach_block_device() {
   if command -v kpartx >/dev/null 2>&1 && kpartx -a -s "$path" >/dev/null 2>&1; then
     ATTACHED_KPARTX="$path"
   fi
-  wait_for_partitions "$path"
+  wait_for_partitions "$path" || true
   ATTACHED_PARENT="$path"
 }
 
@@ -591,8 +651,8 @@ attach_disk_image() {
     fi
     ATTACHED_NBD="$nbd"
     sleep 0.5
-    command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 >/dev/null 2>&1 || true
-    wait_for_partitions "$nbd"
+    settle_udev
+    wait_for_partitions "$nbd" || true
     ATTACHED_PARENT="$nbd"
     return 0
   fi
@@ -604,7 +664,8 @@ attach_disk_image() {
       || die "Could not attach '$image' read-only via losetup. Is the VM fully stopped?"
   fi
   ATTACHED_LOOP="$loop"
-  wait_for_partitions "$loop"
+  settle_udev
+  wait_for_partitions "$loop" || true
   ATTACHED_PARENT="$loop"
 }
 
@@ -613,6 +674,20 @@ fstype_is_guest_root() {
     ext2|ext3|ext4|xfs|btrfs) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+fstype_is_skipped() {
+  case "$1" in
+    vfat|fat|fat12|fat16|fat32|exfat|ntfs|swap|iso9660|udf) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+disk_has_partition_table() {
+  local parent="$1" pttype
+  lsblk_disk_rows "$parent" | lsblk_has_child_rows "$parent" && return 0
+  pttype="$(blkid -o value -s PTTYPE "$parent" 2>/dev/null || true)"
+  [[ -n "$pttype" ]]
 }
 
 ro_mount_opts() {
@@ -631,12 +706,47 @@ blk_fstype() {
 }
 
 list_candidate_partitions() {
-  local parent="$1" name fstype type
-  while read -r name fstype type; do
-    [[ "$type" == part ]] || continue
-    fstype_is_guest_root "$fstype" || continue
-    printf '%s\n' "$name"
-  done < <(lsblk -ln -p -o NAME,FSTYPE,TYPE "$parent" 2>/dev/null)
+  local parent="$1" name fstype label p base
+  local -a labelled=() fs=() unknown=()
+  while read -r name fstype label; do
+    [[ -n "$name" && "$name" != "$parent" ]] || continue
+    fstype_is_skipped "$fstype" && continue
+    case "$label" in
+      rootfs|root) labelled+=("$name") ;;
+      *)
+        if fstype_is_guest_root "$fstype"; then
+          fs+=("$name")
+        else
+          unknown+=("$name")
+        fi
+        ;;
+    esac
+  done < <(lsblk_disk_rows "$parent")
+
+  if ((${#labelled[@]} + ${#fs[@]} + ${#unknown[@]} == 0)); then
+    base="$(basename "$parent")"
+    for p in "/dev/${base}p"* "/dev/mapper/${base}p"*; do
+      [[ -e "$p" || -b "$p" ]] || continue
+      [[ "$p" == *'*' ]] && continue
+      fstype="$(blk_fstype "$p")"
+      fstype_is_skipped "$fstype" && continue
+      label="$(lsblk -nrno LABEL "$p" 2>/dev/null | head -n1 || true)"
+      case "$label" in
+        rootfs|root) labelled+=("$p") ;;
+        *)
+          if fstype_is_guest_root "$fstype"; then
+            fs+=("$p")
+          else
+            unknown+=("$p")
+          fi
+          ;;
+      esac
+    done
+  fi
+
+  for p in ${labelled[@]+"${labelled[@]}"} ${fs[@]+"${fs[@]}"} ${unknown[@]+"${unknown[@]}"}; do
+    printf '%s\n' "$p"
+  done
 }
 
 partition_looks_like_root() {
@@ -645,12 +755,25 @@ partition_looks_like_root() {
 }
 
 try_mount_ro() {
-  local src="$1" dest="$2" fstype="$3" opts
-  opts="$(ro_mount_opts "$fstype")"
-  if mount -o "${opts},nosymfollow" "$src" "$dest" 2>/dev/null; then
-    return 0
+  local src="$1" dest="$2" fstype="${3:-}" opts
+  local -a optlist=()
+  if fstype_is_guest_root "$fstype"; then
+    opts="$(ro_mount_opts "$fstype")"
+    optlist+=("${opts},nosymfollow" "$opts")
+  else
+    opts="$(ro_mount_opts ext4)"
+    optlist+=("${opts},nosymfollow" "$opts")
+    opts="$(ro_mount_opts xfs)"
+    optlist+=("${opts},nosymfollow" "$opts")
+    opts="$(ro_mount_opts btrfs)"
+    optlist+=("${opts},nosymfollow" "$opts")
   fi
-  mount -o "$opts" "$src" "$dest"
+  for opts in "${optlist[@]}"; do
+    if mount -o "$opts" "$src" "$dest" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 try_mount_rw() {
@@ -689,15 +812,19 @@ mount_guest_root() {
   mkdir -p "$mp" || die "Could not create mountpoint $mp (is /run full?)."
   MOUNTPOINT="$mp"
 
+  wait_for_partitions "$parent" || true
   mapfile -t parts < <(list_candidate_partitions "$parent")
   if ((${#parts[@]} == 0)); then
+    if disk_has_partition_table "$parent"; then
+      die "Found a partition table on $parent but no usable guest root (skipping vfat/swap; waited for ${parent}p*)."
+    fi
     parts=("$parent")
   fi
   for part in "${parts[@]}"; do
     [[ -n "$part" ]] || continue
     fstype="$(blk_fstype "$part")"
-    fstype_is_guest_root "$fstype" || [[ "$part" == "$parent" ]] || continue
-    if try_mount_ro "$part" "$mp" "${fstype:-ext4}"; then
+    fstype_is_skipped "$fstype" && continue
+    if try_mount_ro "$part" "$mp" "$fstype"; then
       if partition_looks_like_root "$mp"; then
         ATTACHED_PARTITION="$part"
         if [[ "$APPLY" == 1 ]]; then

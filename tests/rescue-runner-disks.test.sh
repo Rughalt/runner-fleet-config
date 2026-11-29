@@ -423,6 +423,83 @@ check_not "mount_guest_rw does not lazy-umount the RO probe" \
     "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "seele lock is held for the attach window" \
   grep -q '/run/lock/seele-runners.lock' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "partition wait uses udevadm settle" grep -q 'udevadm settle' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "partition wait refreshes with partx" grep -q 'partx -u' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "partition enumerate uses lsblk -nrpo NAME,FSTYPE,LABEL" \
+  grep -q 'lsblk -nrpo NAME,FSTYPE,LABEL' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "partition enumerate does not use lsblk -P (FSTYPE collides with TYPE)" \
+  grep -qE 'lsblk -P' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "vfat ESP partitions are skipped" grep -q 'vfat|fat|' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "a partitioned disk does not fall back to the whole device" \
+  grep -q 'Found a partition table on' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+echo
+echo "== partition probe =="
+
+_real_lsblk_rows="$(declare -f lsblk_disk_rows)"
+_real_refresh_pt="$(declare -f refresh_partition_table)"
+LATE_FILE="$WORK/late-lsblk"
+printf '0\n' >"$LATE_FILE"
+lsblk_disk_rows() {
+  local n
+  n="$(cat "$LATE_FILE")"
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$LATE_FILE"
+  printf '/dev/loop9\n'
+  if ((n >= 3)); then
+    printf '/dev/loop9p1 vfat UEFI\n'
+    printf '/dev/loop9p2 ext4 rootfs\n'
+  fi
+}
+refresh_partition_table() { return 0; }
+sleep() { :; }
+wait_for_partitions /dev/loop9
+check "wait_for_partitions retries until partition nodes appear" \
+  bash -c '(( $(cat "$1") >= 3 ))' _ "$LATE_FILE"
+mapfile -t CANDS < <(list_candidate_partitions /dev/loop9)
+check_eq "labelled rootfs is preferred over UEFI" "/dev/loop9p2" "${CANDS[0]:-}"
+check_eq "only the ext4 rootfs is a candidate" "1" "${#CANDS[@]}"
+unset -f sleep
+eval "$_real_lsblk_rows"
+eval "$_real_refresh_pt"
+
+lsblk_disk_rows() {
+  printf '/dev/loop8\n'
+  printf '/dev/loop8p1 vfat UEFI\n'
+  printf '/dev/loop8p2 ext4 rootfs\n'
+  printf '/dev/loop8p3 ext4 data\n'
+}
+mapfile -t CANDS < <(list_candidate_partitions /dev/loop8)
+check_eq "rootfs label sorts before other ext4" "/dev/loop8p2" "${CANDS[0]:-}"
+check_eq "the extra ext4 partition is still a candidate" "/dev/loop8p3" "${CANDS[1]:-}"
+eval "$_real_lsblk_rows"
+
+lsblk_disk_rows() {
+  printf '/dev/loop7\n'
+  printf '/dev/loop7p1 vfat UEFI\n'
+}
+ESP_OUT="$(
+  trap - EXIT
+  CURRENT_VM=esp-only
+  ATTACHED_PARENT=/dev/loop7
+  mount_guest_root 2>&1
+)" && ESP_RC=0 || ESP_RC=$?
+check "GPT with only a vfat ESP does not fall back to the whole disk" \
+  bash -c '(( "$1" != 0 ))' _ "$ESP_RC"
+check "the ESP-only error names the partition table" \
+  grep -q 'Found a partition table on /dev/loop7' <<<"$ESP_OUT"
+eval "$_real_lsblk_rows"
+
+mkdir -p "$WORK/probe-mnt"
+PROBE_OUT="$(
+  set -e
+  if try_mount_ro /dev/null "$WORK/probe-mnt" ext4; then
+    printf 'mounted\n'
+  else
+    printf 'survived rc=1\n'
+  fi
+)"
+check "a failed probe mount does not abort the candidate loop" grep -q 'survived rc=1' <<<"$PROBE_OUT"
 
 echo
 echo "== host free space =="
@@ -680,6 +757,8 @@ run_real_loop_e2e() {
   check "real loop e2e did not touch host home/work bait" grep -qx HOSTKEEP "$HOST_BAIT/home/runner/work/file"
   check "real loop e2e did not touch host apt bait" grep -qx HOSTKEEP "$HOST_BAIT/var/cache/apt/archives/pkg.deb"
   unset -f fstrim
+  eval "$(declare -f _orig_mount_guest_root | sed '1s/_orig_mount_guest_root/mount_guest_root/')"
+  unset -f _orig_mount_guest_root
 }
 
 run_signal_interrupt_e2e() {
@@ -776,8 +855,138 @@ os.execv("/bin/bash", ["bash", sys.argv[1]])' "$helper" >"$log" 2>&1 &
   fi
 }
 
+# losetup -P does not emit /dev/loopNp* until udev or partx runs. This
+# environment has partx but no udevadm; Seele has both. Always partx -u.
+attach_gpt_loop() {
+  local img="$1"
+  shift
+  local loop i
+  loop="$(losetup -f --show "$@" -P "$img")"
+  command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 >/dev/null 2>&1 || true
+  if command -v partx >/dev/null 2>&1; then
+    partx -u "$loop" >/dev/null 2>&1 || partx -a "$loop" >/dev/null 2>&1 || true
+  fi
+  for _try in $(seq 1 40); do
+    [[ -b "${loop}p1" && -b "${loop}p2" ]] && break
+    sleep 0.1
+  done
+  printf '%s\n' "$loop"
+}
+
+make_gpt_root_image() {
+  local img="$1" populate="$2" loop p1 p2
+  dd if=/dev/zero of="$img" bs=1M count=128 status=none
+  printf 'label: gpt\n,64M,U\n,,L\n' | sfdisk -q "$img"
+  loop="$(attach_gpt_loop "$img")"
+  p1="${loop}p1"
+  p2="${loop}p2"
+  [[ -b "$p1" && -b "$p2" ]] || { losetup -d "$loop" || true; return 1; }
+  if command -v mkfs.vfat >/dev/null 2>&1; then
+    mkfs.vfat -n UEFI "$p1" >/dev/null
+  else
+    mkfs.fat -n UEFI "$p1" >/dev/null
+  fi
+  mkfs.ext4 -F -q -L rootfs "$p2"
+  mkdir -p "$populate"
+  mount "$p2" "$populate"
+  make_guest "$populate"
+  umount "$populate"
+  losetup -d "$loop"
+}
+
+run_gpt_loop_e2e() {
+  local img populate="$WORK/gpt-populate" vm=gpt-vm
+  local part_file="$WORK/gpt-part" apply_mounts="$WORK/gpt-mounts"
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  make_gpt_root_image "$img" "$populate" \
+    || { fail "could not build a GPT test image (need sfdisk, mkfs.vfat/fat, losetup)"; return 0; }
+
+  guest_root_is_mounted() {
+    local p="$1"
+    [[ -n "$p" ]] || return 1
+    if command -v mountpoint >/dev/null 2>&1; then
+      mountpoint -q "$p"
+    else
+      grep -q " $p " /proc/mounts 2>/dev/null
+    fi
+  }
+  assert_owned_runner_vm() { return 0; }
+  vm_state() { printf 'STOPPED\n'; }
+  find_vm_pool() { printf 'seele-cow\n'; }
+  storage_driver() { printf 'dir\n'; }
+  disk_is_held() { return 1; }
+  print_host_df() { printf 'host-df %s\n' "$1"; }
+  print_pool_backing_usage() { return 0; }
+  trim_pool_and_report() { return 0; }
+  fstrim() { command fstrim "$@" || true; }
+
+  eval "$(declare -f mount_guest_root | sed '1s/mount_guest_root/_orig_mount_guest_root/')"
+  mount_guest_root() {
+    _orig_mount_guest_root
+    printf '%s\n' "${ATTACHED_PARTITION:-}" >"$part_file"
+    awk -v mp="$MOUNTPOINT" '$2==mp {print}' /proc/mounts >"$apply_mounts"
+  }
+
+  APPLY=0
+  START_AFTER=0
+  CURRENT_VM=""
+  ATTACHED_LOOP=""
+  MOUNTPOINT=""
+  ATTACHED_PARTITION=""
+  rescue_vm "$vm" >/dev/null
+  check "GPT dry-run picked the ext4 rootfs partition" grep -Eq 'p2$' "$part_file"
+  check_not "GPT dry-run did not mount the whole disk" grep -Eq 'loop[0-9]+$' "$part_file"
+  check "GPT dry-run left guest _work" \
+    bash -c '
+      loop=$(losetup -f --show -r -P "$1")
+      command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 >/dev/null 2>&1 || true
+      command -v partx >/dev/null 2>&1 && { partx -u "$loop" >/dev/null 2>&1 || partx -a "$loop" >/dev/null 2>&1 || true; }
+      mkdir -p "$2"
+      mount -o ro,noload "${loop}p2" "$2"
+      test -f "$2/opt/actions-runner/_work/job/checkout/file"
+      rc=$?
+      umount "$2"
+      losetup -d "$loop"
+      exit $rc
+    ' _ "$img" "$populate"
+
+  APPLY=1
+  ATTACHED_LOOP=""
+  MOUNTPOINT=""
+  ATTACHED_PARTITION=""
+  : >"$part_file"
+  rescue_vm "$vm" >/dev/null
+  check "GPT apply picked the ext4 rootfs partition" grep -Eq 'p2$' "$part_file"
+  check_not "GPT apply mount lacks noload" grep -q noload "$apply_mounts"
+  check "GPT apply is read-write" grep -q ' rw,' "$apply_mounts"
+  check_eq "GPT apply cleared ATTACHED_LOOP" "" "${ATTACHED_LOOP:-}"
+  check "GPT apply left no losetup on the image" \
+    bash -c '[[ -z "$(losetup -j "$1" 2>/dev/null || true)" ]]' _ "$img"
+
+  mkdir -p "$populate"
+  loop="$(attach_gpt_loop "$img" -r)"
+  mount -o ro,noload "${loop}p2" "$populate"
+  check "GPT apply deleted guest _work" test ! -e "$populate/opt/actions-runner/_work/job"
+  check "GPT apply left guest credentials" test -f "$populate/opt/actions-runner/.credentials"
+  umount "$populate"
+  losetup -d "$loop"
+
+  check "GPT e2e did not touch host _work bait" grep -qx HOSTKEEP "$HOST_BAIT/opt/actions-runner/_work/file"
+  unset -f fstrim
+  eval "$(declare -f _orig_mount_guest_root | sed '1s/_orig_mount_guest_root/mount_guest_root/')"
+  unset -f _orig_mount_guest_root
+}
+
 if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1; then
   run_real_loop_e2e
+  echo
+  echo "== GPT UEFI+rootfs loop end-to-end =="
+  if command -v sfdisk >/dev/null 2>&1 && { command -v mkfs.vfat >/dev/null 2>&1 || command -v mkfs.fat >/dev/null 2>&1; }; then
+    run_gpt_loop_e2e
+  else
+    pass "GPT loop e2e skipped (need sfdisk and mkfs.vfat/fat)"
+  fi
   echo
   echo "== all-VM SIGTERM/SIGINT leave no attach =="
   if command -v python3 >/dev/null 2>&1; then
