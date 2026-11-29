@@ -199,7 +199,8 @@ An active GitHub
 worker or Forgejo job container causes that VM to be skipped rather than
 interrupted. For an idle target, its runner service is briefly stopped to prevent
 a new job from arriving during deletion, then restored to its previous state.
-Stopped or errored VMs are also left stopped.
+Stopped or errored VMs are also left stopped; recover those with
+`rescue-runner-disks.sh` instead.
 
 `--force` overrides that skip: it terminates the running job, force-kills a
 runner service that refuses to stop, and restarts the runner afterwards even
@@ -295,6 +296,48 @@ can still hold real data, so it stays opt-in. Because the timer is baked into
 the golden snapshot, existing clones keep the old behaviour until they are
 rebuilt.
 
+## Rescuing a full pool / ERROR VMs
+
+When the Incus pool fills the host disk, runner VMs land in `STOPPED` or
+`ERROR` and `cleanup-runner-disks.sh` will not start them. `rescue-runner-disks.sh`
+attaches the VM root disk on the host, mounts the guest filesystem, and deletes
+only allowlisted disposable data — without booting the guest first.
+
+This automates the manual recovery that used to be Incus surgery: force-stop an
+ERROR VM, attach its qcow2/raw/LVM disk (`qemu-nbd` or `losetup`), mount the
+guest root, remove runner `_work` / `_diag` / tool-cache leftovers / apt
+archives / old journals, `fstrim` so the sparse pool file can give space back
+to the host, then detach. Runner registration files (`.runner`, `.credentials*`)
+and Docker volumes are never touched. Docker overlay/buildkit is skipped as
+unsafe offline; prune it with the live cleaner after the VM is bootable.
+
+Default is dry-run. The host mountpoint lives on tmpfs (`/run`), so the script
+still works when `/` has near-zero free space (no large temp files, no volume
+export).
+
+```bash
+sudo ./rescue-runner-disks.sh
+sudo ./rescue-runner-disks.sh --vm selee-trotter-01
+sudo ./rescue-runner-disks.sh --apply
+sudo ./rescue-runner-disks.sh --apply --vm selee-trotter-01
+sudo ./rescue-runner-disks.sh --apply --start --vm selee-trotter-01
+```
+
+`--start` boots the VM afterwards and starts its runner service. Once it is up,
+reclaim Docker space that rescue left alone:
+
+```bash
+sudo ./cleanup-runner-disks.sh --vm selee-trotter-01 --aggressive
+```
+
+`heal-runners.sh` does the same pairing on its own when the host is at least
+95% full: it skips pool growth (growing a loop image would fill `/` further),
+runs offline rescue first, then live cleanup on still-running VMs.
+
+New loop-backed pools and `resize-runner-storage.sh` keep a host free-space
+reserve (`MIN_HOST_FREE_GIB`, 12 GiB by default). `runner-fleet-status.sh`
+warns when host `/`, `/var`, `/var/lib/incus`, or an Incus pool crosses 85%.
+
 ## Growing runner storage
 
 `resize-runner-storage.sh` safely grows (never shrinks) an Incus-managed
@@ -341,14 +384,15 @@ sudo ./runner-fleet-status.sh --watch 10
 sudo ./runner-fleet-status.sh --no-docker
 ```
 
-It reports host CPU/load, RAM, swap and root-disk space; Incus pool usage; and
+It reports host CPU/load, RAM, swap and root-disk space (plus `/var` and
+`/var/lib/incus`); Incus pool usage; and
 per-runner state, service health, resource limits, uptime, load, RAM, swap, root
 filesystem usage/free space, and Docker usage/reclaimable space. The health
 column distinguishes the Incus VM state from actual runner health (`OK`,
 `DISK_HIGH`, `DISK_FULL`, `SERVICE_DOWN`, or `NOT_RUNNING`). The final section
-highlights disks or pools above 80%, swap above 70%, stopped/error VMs, and
-inactive runner services. `--no-docker` provides a faster refresh when the Docker
-disk accounting calls are not needed.
+highlights host/pool usage above 85%, runner VM disks above 80%, swap above 70%,
+stopped/error VMs, and inactive runner services. `--no-docker` provides a faster
+refresh when the Docker disk accounting calls are not needed.
 
 ## What it builds
 
@@ -479,7 +523,8 @@ Useful settings:
 | `GUEST_SWAP_SIZE` | `1G` | Persistent swap baked into the golden VM and its clones. |
 | `DAILY_CLEANUP` | `1` | Enables conservative daily cleanup inside runner VMs. |
 | `DAILY_CLEANUP_VOLUMES` | `0` | Also prune unused Docker volumes in that daily timer. |
-| `POOL_SIZE_GIB` | 60% of free, max 40 | New loop pool size in GiB (minimum 20). |
+| `POOL_SIZE_GIB` | 60% of free, max 40 | New loop pool size in GiB (minimum 20). Never larger than host free space minus `MIN_HOST_FREE_GIB`. |
+| `MIN_HOST_FREE_GIB` | `12` | Host free-space reserve a new or grown loop pool must leave. |
 | `INCUS_STORAGE_POOL` | auto | Reuse this existing Btrfs/LVM/ZFS pool. |
 | `APT_FORCE_IPV4` | `auto` | Retry apt over IPv4; use `1` to force it immediately. |
 | `RUNNER_VERSION` | `latest` | Pin a runner version without the leading `v`. |

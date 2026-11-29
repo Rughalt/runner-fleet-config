@@ -1023,7 +1023,7 @@ cleanup_vm() {
   assert_owned_runner_vm "$vm"
   state="$(vm_state "$vm")"
   if [[ "$state" != RUNNING ]]; then
-    warn "Skipping '$vm': state is ${state:-unknown}; cleanup never starts stopped/error VMs."
+    warn "Skipping '$vm': state is ${state:-unknown}; cleanup never starts stopped/error VMs. Use: sudo ./rescue-runner-disks.sh --vm $vm"
     return
   fi
   before_pct="$(vm_root_percent "$vm" || true)"

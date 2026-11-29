@@ -57,6 +57,10 @@ FORGEJO_API_TOKEN="${FORGEJO_API_TOKEN:-${FORGEJO_TOKEN:-}}"
 FORGEJO_SCOPE="${FORGEJO_SCOPE:-global}"
 FORGEJO_LABELS="${FORGEJO_LABELS:-docker:docker://node:20-bookworm}"
 REPLACE_OFFLINE_RUNNER="${REPLACE_OFFLINE_RUNNER:-0}"
+MIN_HOST_FREE_GIB="${MIN_HOST_FREE_GIB:-12}"
+readonly HOST_CRITICAL_PERCENT=95
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
 
 readonly POTATO_STATE=/etc/runner-fleet-config/potato-runner.json
 readonly POTATO_GITHUB_DIR=/opt/actions-runner
@@ -386,11 +390,47 @@ discover_runner_vms() { # prints "name<TAB>provider" for every discovered runner
   done
 }
 
+host_is_critically_low() {
+  local path pct
+  for path in / /var /var/lib/incus; do
+    [[ -e "$path" ]] || continue
+    pct="$(df -P "$path" 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')"
+    [[ "$pct" =~ ^[0-9]+$ ]] || continue
+    ((pct >= HOST_CRITICAL_PERCENT)) && return 0
+  done
+  return 1
+}
+
+# When the host itself is nearly full, growing the loop pool makes the
+# incident worse. Reclaim disposable guest data first (live cleanup for
+# RUNNING VMs, offline rescue for STOPPED/ERROR).
+maybe_reclaim_host_space() {
+  host_is_critically_low || return 0
+  warn "Host disk is at least ${HOST_CRITICAL_PERCENT}% full; skipping pool growth and reclaiming guest disposable data first."
+  if plan "would run rescue-runner-disks.sh --apply then cleanup-runner-disks.sh --incus."; then
+    printf '    offline ERROR/STOPPED: sudo ./rescue-runner-disks.sh --apply\n' >&2
+    printf '    live: sudo ./cleanup-runner-disks.sh --incus\n' >&2
+    return 0
+  fi
+  if [[ -x "$SCRIPT_DIR/rescue-runner-disks.sh" ]]; then
+    "$SCRIPT_DIR/rescue-runner-disks.sh" --apply \
+      || warn "Offline rescue reported errors; continuing with live cleanup."
+  fi
+  if [[ -x "$SCRIPT_DIR/cleanup-runner-disks.sh" ]]; then
+    "$SCRIPT_DIR/cleanup-runner-disks.sh" --incus \
+      || warn "Live guest cleanup failed."
+  fi
+}
+
 # A loop-backed pool that ran out of room can only be healed by growing it;
 # cleanup is the alternative. Growth enlarges the image file and lets the
 # pool filesystem fill it — never shrink, and always leave the host margin.
 maybe_grow_pool() {
-  local pool="$1" pool_dir src size_mib avail_mib grow_mib new_gib driver
+  local pool="$1" pool_dir src size_mib avail_mib grow_mib new_gib driver reserve_mib
+  if host_is_critically_low; then
+    warn "Not growing pool '$pool': host disk is critically full. Use rescue-runner-disks.sh or cleanup-runner-disks.sh first."
+    return 0
+  fi
   pool_dir="/var/lib/incus/storage-pools/$pool"
   src="$(incus storage get "$pool" source </dev/null 2>/dev/null || true)"
   if [[ -z "$src" || ! -f "$src" ]]; then
@@ -401,11 +441,12 @@ maybe_grow_pool() {
   size_mib="$(df -m --output=size "$pool_dir" | awk 'NR==2 {print $1}')"
   avail_mib="$(df -m --output=avail "$(dirname "$src")" | awk 'NR==2 {print $1}')"
   [[ "$size_mib" =~ ^[0-9]+$ && "$avail_mib" =~ ^[0-9]+$ ]] || return 0
+  reserve_mib=$(( MIN_HOST_FREE_GIB * 1024 ))
   grow_mib=$(( size_mib / 2 ))
   (( grow_mib < 16384 )) && grow_mib=16384
-  (( grow_mib > avail_mib - 8192 )) && grow_mib=$(( avail_mib - 8192 ))
+  (( grow_mib > avail_mib - reserve_mib )) && grow_mib=$(( avail_mib - reserve_mib ))
   if (( grow_mib < 1024 )); then
-    warn "Pool '$pool' is a loop image but its backing filesystem has under 9 GiB free; free host space or move the pool."
+    warn "Pool '$pool' is a loop image but its backing filesystem has under $((MIN_HOST_FREE_GIB + 1)) GiB free; free host space or move the pool."
     return 0
   fi
   new_gib=$(( (size_mib + grow_mib + 1023) / 1024 ))
@@ -431,7 +472,8 @@ report_pool_pressure() {
     [[ "${pct%\%}" =~ ^[0-9]+$ && "${pct%\%}" -ge 90 ]] || continue
     warn "Incus pool '$pool' is $pct full ($avail available of $size)."
     maybe_grow_pool "$pool"
-    printf '    free: sudo ./cleanup-runner-disks.sh\n' >&2
+    printf '    free running VMs: sudo ./cleanup-runner-disks.sh\n' >&2
+    printf '    free STOPPED/ERROR VMs: sudo ./rescue-runner-disks.sh --apply\n' >&2
   done < <(incus storage list --format csv -c n 2>/dev/null)
 }
 
@@ -1054,6 +1096,7 @@ main() {
   fi
   if ((DO_INCUS == 1)); then
     incus admin waitready --timeout=60
+    maybe_reclaim_host_space
     report_pool_pressure
     mkdir -p /run/lock
     exec 9>/run/lock/seele-runners.lock
