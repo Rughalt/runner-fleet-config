@@ -817,8 +817,8 @@ wait_for_vm() {
 }
 
 # Generate a guest script from a sibling helper (write_daily_cleanup_script /
-# write_apply_runner_env_script) so the golden image cannot drift from the
-# on-demand copy.
+# write_apply_runner_env_script / write_guest_apply_script) so the golden
+# image cannot drift from the on-demand copy.
 write_generated_guest_script() {
   local source_script="$1" writer="$2" dest="$3"
   bash -c '
@@ -827,6 +827,24 @@ write_generated_guest_script() {
     source "$1"
     "$2" "$3"
   ' bash "$source_script" "$writer" "$dest"
+}
+
+# Push the canonical docker-limits installer into a running VM and apply it.
+apply_docker_limits_to_guest() {
+  local vm="$1"
+  [[ -n "${TEMP_DIR:-}" ]] || die "apply_docker_limits_to_guest requires TEMP_DIR."
+  write_generated_guest_script "$SCRIPT_DIR/apply-docker-limits.sh" \
+    write_guest_apply_script "$TEMP_DIR/apply-docker-limits"
+  incus file push "$TEMP_DIR/apply-docker-limits" "$vm/root/apply-docker-limits"
+  if [[ "${DAILY_CLEANUP:-1}" == 1 ]]; then
+    write_generated_guest_script "$SCRIPT_DIR/cleanup-runner-disks.sh" \
+      write_daily_cleanup_script "$TEMP_DIR/runner-daily-cleanup"
+    incus file push "$TEMP_DIR/runner-daily-cleanup" "$vm/root/runner-daily-cleanup"
+  fi
+  incus exec "$vm" --env INSTALL_DAILY_CLEANUP="${DAILY_CLEANUP:-1}" \
+    --env DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}" \
+    -- bash /root/apply-docker-limits
+  incus exec "$vm" -- rm -f /root/apply-docker-limits /root/runner-daily-cleanup
 }
 
 write_base_bootstrap() {
@@ -996,6 +1014,15 @@ TIMER
   systemctl enable runner-daily-cleanup.timer
 fi
 
+# daemon.json builder GC + log rotation, job-cleanup hook script, fstrim.timer,
+# idle-cleanup units. The generated installer is pushed by the host.
+if [[ -s /root/apply-docker-limits ]]; then
+  INSTALL_DAILY_CLEANUP="${DAILY_CLEANUP:-1}" \
+    DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}" \
+    bash /root/apply-docker-limits
+  rm -f /root/apply-docker-limits
+fi
+
 touch "$MARKER"
 sync
 GUEST
@@ -1044,6 +1071,9 @@ ensure_base_vm() {
         write_daily_cleanup_script "$TEMP_DIR/runner-daily-cleanup"
       incus file push "$TEMP_DIR/runner-daily-cleanup" "$BASE_VM/root/runner-daily-cleanup"
     fi
+    write_generated_guest_script "$SCRIPT_DIR/apply-docker-limits.sh" \
+      write_guest_apply_script "$TEMP_DIR/apply-docker-limits"
+    incus file push "$TEMP_DIR/apply-docker-limits" "$BASE_VM/root/apply-docker-limits"
     incus exec "$BASE_VM" --env APT_FORCE_IPV4="$APT_FORCE_IPV4" \
       --env GUEST_SWAP_SIZE="$GUEST_SWAP_SIZE" --env DAILY_CLEANUP="$DAILY_CLEANUP" \
       --env DAILY_CLEANUP_VOLUMES="$DAILY_CLEANUP_VOLUMES" \
@@ -1374,6 +1404,7 @@ ensure_runner_vm() {
     incus exec "$name" -- bash /root/apply-runner-env "$service_name"
     incus exec "$name" -- rm -f /root/apply-runner-env
     incus exec "$name" -- systemctl enable --now "$service_name"
+    apply_docker_limits_to_guest "$name"
     log "$name is already configured; no duplicate registration performed."
     return
   fi
@@ -1406,6 +1437,7 @@ ensure_runner_vm() {
   fi
   incus exec "$name" -- rm -f /root/runner-install.sh /root/apply-runner-env /run/github-runner-registration-token
   : >"$TEMP_DIR/registration-token"
+  apply_docker_limits_to_guest "$name"
   log "🐗 $name escaped into $ORG / $RUNNER_GROUP and is running as a systemd service."
 }
 
@@ -1464,6 +1496,7 @@ fingerprint="$(GNUPGHOME="$tmp/gnupg" gpg --batch --with-colons --fingerprint \
 install -o root -g root -m 0755 "$tmp/$asset" /usr/local/bin/forgejo-runner
 install -o runner -g runner -m 0600 /run/forgejo-runner-config.json /home/runner/runner-config.yml
 install -d -o runner -g runner -m 0755 /home/runner/.cache/act
+install -d -o runner -g runner -m 0755 /home/runner/.cache/actcache
 
 cat >/etc/systemd/system/forgejo-runner.service <<'UNIT'
 [Unit]
@@ -1514,6 +1547,7 @@ ensure_forgejo_runner_vm() {
   if incus exec "$name" -- test -s /home/runner/runner-config.yml; then
     [[ -n "$record" ]] || die "$name has local Forgejo credentials but is absent remotely. Delete/recreate its local VM or restore the remote runner."
     incus exec "$name" -- systemctl enable --now forgejo-runner.service
+    apply_docker_limits_to_guest "$name"
     log "🐧 $name is already configured; no duplicate Forgejo identity was created."
     return
   fi
@@ -1534,9 +1568,10 @@ ensure_forgejo_runner_vm() {
   token="$(jq -er '.token' <<<"$identity")"
 
   jq -n --arg url "$FORGEJO_URL" --arg uuid "$uuid" --arg token "$token" \
-    --arg labels "$FORGEJO_LABELS" '{
+    --arg labels "$FORGEJO_LABELS" --arg cache /home/runner/.cache/actcache '{
       log: {level: "info"},
       runner: {capacity: 1, labels: ($labels | split(","))},
+      cache: {enabled: true, dir: $cache},
       container: {docker_host: "unix:///var/run/docker.sock"},
       server: {connections: {forgejo: {url: $url, uuid: $uuid, token: $token}}}
     }' >"$TEMP_DIR/forgejo-runner-config.json"
@@ -1553,6 +1588,7 @@ ensure_forgejo_runner_vm() {
   incus exec "$name" -- rm -f /root/forgejo-runner-install.sh /run/forgejo-runner-config.json
   : >"$TEMP_DIR/forgejo-runner-config.json"
   identity= uuid= token=
+  apply_docker_limits_to_guest "$name"
   log "🐧✨ $name joined $FORGEJO_URL and is running as forgejo-runner.service."
 }
 

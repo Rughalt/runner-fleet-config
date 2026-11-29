@@ -3,7 +3,10 @@ set -Eeuo pipefail
 shopt -s inherit_errexit
 
 # Install one persistent Actions runner directly on an Ubuntu host. This script
-# deliberately does not install, restart, reconfigure, or prune host Docker.
+# does not install, remove, or prune host Docker. After the runner is
+# registered it runs apply-docker-limits.sh, which merges builder GC and log
+# rotation into daemon.json without clobbering other keys and restarts Docker
+# only when no containers are running.
 
 load_local_env() {
   local env_path="${ENV_FILE:-$PWD/.env}" line key value
@@ -515,8 +518,10 @@ install_forgejo_runner() {
   identity="$(forgejo_api POST "$endpoint" -H 'Content-Type: application/json' \
     --data "$(jq -cn --arg name "$RUNNER_NAME" '{name:$name,description:"Direct Ubuntu host managed by runner-fleet-config",ephemeral:false}')")"
   uuid="$(jq -er '.uuid' <<<"$identity")"; token="$(jq -er '.token' <<<"$identity")"
-  jq -n --arg url "$FORGEJO_URL" --arg uuid "$uuid" --arg token "$token" --arg labels "$FORGEJO_LABELS" '{
+  jq -n --arg url "$FORGEJO_URL" --arg uuid "$uuid" --arg token "$token" --arg labels "$FORGEJO_LABELS" \
+    --arg cache "${runner_home}/.cache/actcache" '{
     log:{level:"info"}, runner:{capacity:1,labels:($labels|split(","))},
+    cache:{enabled:true, dir:$cache},
     container:{docker_host:"unix:///var/run/docker.sock"},
     server:{connections:{forgejo:{url:$url,uuid:$uuid,token:$token}}}
   }' >"$FORGEJO_CONFIG"
@@ -643,6 +648,7 @@ main() {
   else
     install_forgejo_runner
   fi
+  "$SCRIPT_DIR/apply-docker-limits.sh" --apply --local
   show_status
 }
 

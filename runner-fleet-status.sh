@@ -95,6 +95,64 @@ docker_summary_vm() {
   ' 2>/dev/null || printf 'unavailable'
 }
 
+# Compact yes/no flags for the docker-limits install (daemon GC, job hook,
+# idle timer, fstrim, daily prune). Used both on the host and inside VMs.
+disk_limits_flags() {
+  local gc=no job=no hook=n/a idle=n/a fstrim=no daily=no
+  if [[ -s /etc/docker/daemon.json ]] && command -v jq >/dev/null 2>&1 \
+     && jq -e '.builder.gc.enabled == true' /etc/docker/daemon.json >/dev/null 2>&1; then
+    gc=yes
+  fi
+  [[ -x /usr/local/sbin/runner-job-cleanup.sh ]] && job=yes
+  if [[ -e /opt/actions-runner/.runner ]]; then
+    if grep -q '^ACTIONS_RUNNER_HOOK_JOB_COMPLETED=' /opt/actions-runner/.env 2>/dev/null; then
+      hook=yes
+    else
+      hook=no
+    fi
+  fi
+  if [[ -e /home/runner/runner-config.yml || -e /etc/forgejo-runner/runner-config.yml ]]; then
+    if systemctl is-enabled --quiet runner-idle-cleanup.timer 2>/dev/null; then
+      idle=yes
+    else
+      idle=no
+    fi
+  fi
+  systemctl is-enabled --quiet fstrim.timer 2>/dev/null && fstrim=yes
+  systemctl is-enabled --quiet runner-daily-cleanup.timer 2>/dev/null && daily=yes
+  printf 'gc=%s job=%s hook=%s idle=%s fstrim=%s daily=%s' \
+    "$gc" "$job" "$hook" "$idle" "$fstrim" "$daily"
+}
+
+disk_limits_flags_vm() {
+  local vm="$1"
+  incus exec "$vm" -- sh -c '
+    gc=no; job=no; hook=n/a; idle=n/a; fstrim=no; daily=no
+    if [ -s /etc/docker/daemon.json ] && command -v jq >/dev/null 2>&1 \
+       && jq -e ".builder.gc.enabled == true" /etc/docker/daemon.json >/dev/null 2>&1; then
+      gc=yes
+    fi
+    [ -x /usr/local/sbin/runner-job-cleanup.sh ] && job=yes
+    if [ -e /opt/actions-runner/.runner ]; then
+      if grep -q "^ACTIONS_RUNNER_HOOK_JOB_COMPLETED=" /opt/actions-runner/.env 2>/dev/null; then
+        hook=yes
+      else
+        hook=no
+      fi
+    fi
+    if [ -e /home/runner/runner-config.yml ] || [ -e /etc/forgejo-runner/runner-config.yml ]; then
+      if systemctl is-enabled --quiet runner-idle-cleanup.timer 2>/dev/null; then
+        idle=yes
+      else
+        idle=no
+      fi
+    fi
+    systemctl is-enabled --quiet fstrim.timer 2>/dev/null && fstrim=yes
+    systemctl is-enabled --quiet runner-daily-cleanup.timer 2>/dev/null && daily=yes
+    printf "gc=%s job=%s hook=%s idle=%s fstrim=%s daily=%s" "$gc" "$job" "$hook" "$idle" "$fstrim" "$daily"
+  ' 2>/dev/null || printf 'unavailable'
+}
+
 service_state_vm() {
   local vm="${1:-}" role="${2:-}" service=""
   [[ -n "$vm" && -n "$role" ]] || { printf 'missing'; return; }
@@ -260,7 +318,7 @@ print_local_runner() {
     WARNINGS+=("🟠 local potato state exists but jq is unavailable")
     return
   fi
-  local provider name user service state
+  local provider name user service state limits
   provider="$(jq -r '.provider // "?"' "$POTATO_STATE")"
   name="$(jq -r '.name // "?"' "$POTATO_STATE")"
   user="$(jq -r '.user // "runner"' "$POTATO_STATE")"
@@ -274,9 +332,56 @@ print_local_runner() {
   else
     state=missing
   fi
+  limits="$(disk_limits_flags)"
   printf '\n🥔 LOCAL POTATO RUNNER\n'
   printf 'Name: %s | provider: %s | user: %s | service: %s\n' "$name" "$provider" "$user" "${state:-unknown}"
+  printf 'Disk limits: %s\n' "$limits"
   [[ "$state" == active ]] || WARNINGS+=("🔴 local runner $name service is ${state:-unknown}")
+}
+
+warn_missing_limits() {
+  local label="$1" provider="$2" flags="$3"
+  [[ "$flags" == *'gc=yes'* ]] || WARNINGS+=("🟠 $label missing Docker builder GC (apply-docker-limits.sh)")
+  [[ "$flags" == *'job=yes'* ]] || WARNINGS+=("🟠 $label missing /usr/local/sbin/runner-job-cleanup.sh")
+  [[ "$flags" == *'fstrim=yes'* ]] || WARNINGS+=("🟠 $label fstrim.timer is not enabled")
+  [[ "$flags" == *'daily=yes'* ]] || WARNINGS+=("🟠 $label runner-daily-cleanup.timer is not enabled")
+  if [[ "$provider" == github || "$provider" == github-runner-v1 || "$provider" == runner-v1 ]]; then
+    [[ "$flags" == *'hook=yes'* ]] || WARNINGS+=("🟠 $label missing GitHub ACTIONS_RUNNER_HOOK_JOB_COMPLETED")
+  fi
+  if [[ "$provider" == forgejo || "$provider" == forgejo-runner-v1 ]]; then
+    [[ "$flags" == *'idle=yes'* ]] || WARNINGS+=("🟠 $label runner-idle-cleanup.timer is not enabled")
+  fi
+}
+
+print_disk_limits() {
+  local record vm role provider state flags
+  local -a records=() rows=('NAME\tPROVIDER\tLIMITS')
+  printf '\n🛡️ DISK LIMITS\n'
+  mapfile -t records < <(owned_runner_vms)
+  for record in "${records[@]}"; do
+    IFS=$'\t' read -r vm role <<<"$record"
+    [[ -n "$vm" ]] || continue
+    [[ "$role" == forgejo-runner-v1 ]] && provider=forgejo || provider=github
+    state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1)"
+    if [[ "$state" != RUNNING ]]; then
+      rows+=("$vm\t$provider\t${state:-?}")
+      continue
+    fi
+    flags="$(disk_limits_flags_vm "$vm")"
+    rows+=("$vm\t$provider\t$flags")
+    warn_missing_limits "$vm" "$provider" "$flags"
+  done
+  if [[ -s "$POTATO_STATE" ]]; then
+    provider="$(jq -r '.provider // "?"' "$POTATO_STATE" 2>/dev/null || printf '?')"
+    flags="$(disk_limits_flags)"
+    rows+=("potato\t$provider\t$flags")
+    warn_missing_limits "local potato" "$provider" "$flags"
+  fi
+  if ((${#rows[@]} == 1)); then
+    printf 'No managed runners found.\n'
+    return
+  fi
+  printf '%b\n' "${rows[@]}" | print_table
 }
 
 render() {
@@ -286,6 +391,7 @@ render() {
   print_storage_pools
   print_runner_vms
   print_local_runner
+  print_disk_limits
   printf '\n🩺 HEALTH\n'
   if ((${#WARNINGS[@]} == 0)); then
     printf '✅ No capacity or service warnings detected.\n'
