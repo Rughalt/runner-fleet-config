@@ -5,6 +5,10 @@ shopt -s inherit_errexit
 # Reclaim disposable data from provisioner-owned runner VMs that are STOPPED
 # or in ERROR, without booting them. The live cleaner cannot do this: it
 # refuses to start stopped/error VMs. Default is dry-run.
+#
+# Attach/mount helpers MUST set globals (ATTACHED_*, MOUNTPOINT) in this
+# shell. Never capture them with $(...): a subshell would drop the attach
+# state, leave the disk mounted, and make guest_abs fall back to host paths.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
@@ -15,17 +19,25 @@ START_AFTER=0
 TARGET_VM=""
 MODE=all
 readonly RESCUE_LOCK_FILE=/run/lock/runner-fleet-rescue.lock
+readonly SEELE_LOCK_FILE=/run/lock/seele-runners.lock
 readonly JOURNAL_MAX_AGE_DAYS=7
 readonly HOST_WARN_PERCENT=85
 readonly HOST_CRITICAL_PERCENT=95
 INCUS_STORAGE_ROOT="${INCUS_STORAGE_ROOT:-/var/lib/incus/storage-pools}"
+INCUS_DISKS_DIR="${INCUS_DISKS_DIR:-/var/lib/incus/disks}"
 RESCUE_MOUNT_ROOT="${RESCUE_MOUNT_ROOT:-/run/runner-fleet-rescue}"
 
 # Attach state. detach_disk is idempotent and is the EXIT trap.
 ATTACHED_NBD=""
 ATTACHED_LOOP=""
 ATTACHED_KPARTX=""
+ATTACHED_LVM=""
+ATTACHED_PARENT=""
+ATTACHED_PARTITION=""
+ATTACHED_POOL=""
+VM_DISK_IMAGE=""
 MOUNTPOINT=""
+CURRENT_VM=""
 
 rescue_log()  { printf '\n🛟 [%s] %s\n' "$(date '+%F %T')" "$*"; }
 
@@ -40,11 +52,12 @@ Usage:
 Offline rescue attaches a stopped runner VM's root disk on the host, mounts
 the guest filesystem, and deletes only allowlisted disposable data. It never
 boots the guest to clean it, never touches runner registration/credentials,
-and never touches Docker volumes.
+and never touches Docker volumes. RUNNING VMs are skipped (use
+cleanup-runner-disks.sh).
 
 Options:
   --apply     Perform the stop/attach/delete/fstrim. Default is dry-run.
-  --dry-run   Explicit dry-run (the default).
+  --dry-run   Explicit dry-run (the default). Dry-run attaches read-only.
   --vm NAME   One owned Incus runner VM.
   --start     After a successful --apply, start the VM and its runner service.
   --help      Show this help.
@@ -59,6 +72,8 @@ Allowlisted guest paths (contents only):
 
 Docker overlay/buildkit/volumes are reported and left alone; prune those with
 cleanup-runner-disks.sh after the VM is bootable again.
+
+Rescue cannot help if the Incus pool filesystem itself fails to mount.
 EOF
 }
 
@@ -90,13 +105,16 @@ require_rescue_privileges() {
   mkdir -p /run/lock
   exec 9>"$RESCUE_LOCK_FILE"
   flock -n 9 || die "Another runner disk rescue is already running."
+  exec 8>"$SEELE_LOCK_FILE"
+  flock -n 8 || die "The runner provisioner or another maintenance run is active. Stop it or wait for it to finish."
 }
 
 # ---------------------------------------------------------------------------
-# Host free-space helpers (also used conceptually by provisioner/heal/status)
+# Host free-space helpers
 # ---------------------------------------------------------------------------
 host_mount_percent() {
   local path="${1:-/}" pct
+  [[ -e "$path" ]] || { printf '\n'; return 0; }
   pct="$(df -P "$path" 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')"
   if [[ "$pct" =~ ^[0-9]+$ ]]; then
     printf '%s\n' "$pct"
@@ -107,6 +125,7 @@ host_mount_percent() {
 
 host_mount_free_bytes() {
   local path="${1:-/}" free
+  [[ -e "$path" ]] || { printf '0\n'; return 0; }
   free="$(df -PB1 "$path" 2>/dev/null | awk 'NR==2 {print $4}')"
   if [[ "$free" =~ ^[0-9]+$ ]]; then
     printf '%s\n' "$free"
@@ -126,25 +145,49 @@ host_is_critically_low() {
   return 1
 }
 
-# Remaining host bytes after growing a loop image by delta_bytes.
-host_reserve_remaining() {
-  local mount_path="$1" delta_bytes="$2" free remaining
-  free="$(host_mount_free_bytes "$mount_path")"
-  remaining=$((free - delta_bytes))
-  printf '%s\n' "$remaining"
-}
-
-pool_size_fits_host_reserve() {
-  local free_gib="$1" pool_gib="$2" reserve_gib="$3"
-  [[ "$free_gib" =~ ^[0-9]+$ && "$pool_gib" =~ ^[1-9][0-9]*$ && "$reserve_gib" =~ ^[1-9][0-9]*$ ]] \
-    || return 1
-  ((pool_gib <= free_gib - reserve_gib))
-}
-
 print_host_df() {
-  local label="$1"
+  local label="$1" p
+  local -a paths=()
   printf '%s host disk usage:\n' "$label"
-  df -hP / /var /var/lib/incus 2>/dev/null | awk 'NR==1 || !seen[$1]++ {print}'
+  for p in / /var /var/lib/incus; do
+    [[ -e "$p" ]] || continue
+    paths+=("$p")
+  done
+  ((${#paths[@]} > 0)) || return 0
+  df -hP "${paths[@]}" | awk 'NR==1 || !seen[$1]++ {print}'
+}
+
+warn_near_zero_space() {
+  local path fstype root_pct
+  for path in / /var /var/lib/incus; do
+    [[ -e "$path" ]] || continue
+    fstype="$(findmnt -n -o FSTYPE --target "$path" 2>/dev/null || true)"
+    if [[ "$fstype" == btrfs ]] && command -v btrfs >/dev/null 2>&1; then
+      warn "Btrfs usage on $path (if Data,unallocated is tiny, free a few hundred MB before rescue):"
+      btrfs filesystem usage "$path" 2>/dev/null || true
+    fi
+  done
+  root_pct="$(host_mount_percent /)"
+  if host_is_critically_low; then
+    warn "Host is at least ${HOST_CRITICAL_PERCENT}% full. Free a few hundred MB first so mount/nbd metadata can be allocated. Rescue uses ${RESCUE_MOUNT_ROOT} (tmpfs) and does not export volumes."
+  elif [[ "$root_pct" =~ ^[0-9]+$ ]] && ((root_pct >= HOST_WARN_PERCENT)); then
+    warn "Host root is ${root_pct}% full (warning threshold ${HOST_WARN_PERCENT}%)."
+  fi
+}
+
+print_pool_backing_usage() {
+  local label="$1" pool="$2" img dir
+  [[ -n "$pool" ]] || return 0
+  img="$INCUS_DISKS_DIR/${pool}.img"
+  dir="$INCUS_STORAGE_ROOT/$pool"
+  printf '%s pool %s backing:\n' "$label" "$pool"
+  if [[ -f "$img" ]]; then
+    du -h -- "$img" 2>/dev/null || true
+  elif [[ -d "$dir" ]]; then
+    du -sh -- "$dir" 2>/dev/null || true
+  else
+    printf '   (no loop image at %s)\n' "$img"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -178,8 +221,63 @@ is_protected_guest_path() {
 }
 
 guest_abs() {
-  local root="$1" rel="$2"
+  local root="$1" rel="$2" prefix
+  [[ -n "$root" ]] || die "guest_abs: empty guest root (refusing to use host paths)."
+  prefix="${RESCUE_MOUNT_ROOT%/}"
+  [[ "$root" == "$prefix"/* ]] \
+    || die "guest_abs: root '$root' is not under $prefix."
   printf '%s%s\n' "${root%/}" "$rel"
+}
+
+path_is_safe_under_mount() {
+  local mount="$1" path="$2" cur rel component resolved
+  [[ -n "$mount" && -n "$path" ]] || return 1
+  [[ "$path" == "$mount" || "$path" == "$mount"/* ]] || return 1
+  cur="$mount"
+  rel="${path#"$mount"}"
+  rel="${rel#/}"
+  if [[ -n "$rel" ]]; then
+    while [[ "$rel" == */* ]]; do
+      component="${rel%%/*}"
+      rel="${rel#*/}"
+      [[ -n "$component" ]] || continue
+      cur="$cur/$component"
+      [[ -L "$cur" ]] && return 1
+    done
+    if [[ -n "$rel" ]]; then
+      cur="$cur/$rel"
+      [[ -L "$cur" ]] && return 1
+    fi
+  fi
+  resolved="$(realpath -e "$path" 2>/dev/null || true)"
+  [[ -n "$resolved" ]] || return 1
+  [[ "$resolved" == "$mount" || "$resolved" == "$mount"/* ]]
+}
+
+guest_root_is_mounted() {
+  local mp="$1"
+  [[ -n "$mp" ]] || return 1
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q "$mp"
+  else
+    grep -q " $mp " /proc/mounts 2>/dev/null
+  fi
+}
+
+assert_guest_mounted() {
+  local prefix="${RESCUE_MOUNT_ROOT%/}"
+  [[ -n "${MOUNTPOINT:-}" ]] \
+    || die "Refusing to modify files: guest is not mounted (empty MOUNTPOINT). This guard exists so a failed attach cannot delete host paths."
+  [[ "$MOUNTPOINT" == "$prefix"/* ]] \
+    || die "Refusing to modify files: MOUNTPOINT '$MOUNTPOINT' is not under $prefix."
+  guest_root_is_mounted "$MOUNTPOINT" \
+    || die "Refusing to modify files: '$MOUNTPOINT' is not a mountpoint."
+}
+
+rescue_mountpoint_for() {
+  local vm="$1"
+  [[ "$vm" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Invalid VM name for mountpoint."
+  printf '%s/%s\n' "${RESCUE_MOUNT_ROOT%/}" "$vm"
 }
 
 # ---------------------------------------------------------------------------
@@ -188,7 +286,7 @@ guest_abs() {
 detach_disk() {
   local mp="$MOUNTPOINT"
   if [[ -n "$mp" ]]; then
-    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$mp" 2>/dev/null; then
+    if guest_root_is_mounted "$mp"; then
       umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
     elif grep -q " $mp " /proc/mounts 2>/dev/null; then
       umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
@@ -208,6 +306,12 @@ detach_disk() {
     losetup -d "$ATTACHED_LOOP" >/dev/null 2>&1 || true
     ATTACHED_LOOP=""
   fi
+  if [[ -n "${ATTACHED_LVM:-}" ]]; then
+    lvchange -an "$ATTACHED_LVM" >/dev/null 2>&1 || true
+    ATTACHED_LVM=""
+  fi
+  ATTACHED_PARENT=""
+  ATTACHED_PARTITION=""
 }
 
 find_vm_pool() {
@@ -220,24 +324,36 @@ find_vm_pool() {
   printf '%s\n' "$pool"
 }
 
+vm_incus_project() {
+  local vm="$1" project
+  project="$(incus list "$vm" --format json 2>/dev/null \
+    | jq -r '.[0].project // empty' 2>/dev/null || true)"
+  printf '%s\n' "${project:-default}"
+}
+
+storage_driver() {
+  incus storage get "$1" driver 2>/dev/null || true
+}
+
 is_qcow2_image() {
   local image="$1" magic
   [[ -f "$image" ]] || return 1
-  magic="$(head -c 4 "$image" 2>/dev/null || true)"
-  [[ "$magic" == $'QFI\xfb' ]]
+  if command -v qemu-img >/dev/null 2>&1; then
+    if qemu-img info --output=json "$image" 2>/dev/null | grep -q '"format": "qcow2"'; then
+      return 0
+    fi
+  fi
+  magic="$(od -An -N4 -tx1 "$image" 2>/dev/null | tr -d ' \n')"
+  [[ "$magic" == 514649fb ]]
 }
 
-find_vm_disk() {
-  local vm="$1" pool="${2:-}" dir name
+find_file_backed_disk() {
+  local vm="$1" pool="$2" dir name
   local -a dirs=()
-  [[ -n "$pool" ]] || pool="$(find_vm_pool "$vm")"
-  [[ -n "$pool" ]] || return 1
-
   dirs+=(
     "$INCUS_STORAGE_ROOT/$pool/virtual-machines/$vm"
     "$INCUS_STORAGE_ROOT/$pool/virtual-machines/default_$vm"
   )
-
   for dir in "${dirs[@]}"; do
     [[ -d "$dir" ]] || continue
     for name in qemu.qcow2 root.img disk.qcow2; do
@@ -254,18 +370,90 @@ find_vm_disk() {
       return 0
     done < <(find "$dir" -maxdepth 1 -type f \( -name '*.qcow2' -o -name '*.img' -o -name '*.raw' \) -print0 2>/dev/null)
   done
+  return 1
+}
 
-  for name in \
-    "/dev/$pool/$vm.block" \
-    "/dev/mapper/${pool}-${vm}.block" \
-    "/dev/zvol/$pool/virtual-machines/$vm.block"
-  do
-    if [[ -e "$name" ]]; then
-      printf '%s\n' "$name"
+find_lvm_block() {
+  local vm="$1" pool="$2" vg project name
+  vg="$(incus storage get "$pool" lvm.vg_name 2>/dev/null || true)"
+  [[ -n "$vg" ]] || return 1
+  project="$(vm_incus_project "$vm")"
+  local -a names=()
+  if [[ -n "$project" && "$project" != default ]]; then
+    names+=("virtual-machines_${project}_${vm}.block")
+  fi
+  names+=("virtual-machines_${vm}.block")
+  for name in "${names[@]}"; do
+    if [[ -e "/dev/$vg/$name" || -e "/dev/mapper/${vg}-${name}" ]]; then
+      printf '%s/%s\n' "$vg" "$name"
       return 0
     fi
   done
   return 1
+}
+
+find_zfs_block() {
+  local vm="$1" pool="$2" zpool project
+  zpool="$(incus storage get "$pool" zfs.pool_name 2>/dev/null || true)"
+  [[ -n "$zpool" ]] || return 1
+  project="$(vm_incus_project "$vm")"
+  local -a cands=()
+  if [[ -n "$project" && "$project" != default ]]; then
+    cands+=(
+      "/dev/zvol/$zpool/$project/virtual-machines/$vm.block"
+      "/dev/zvol/$zpool/virtual-machines/${project}_${vm}.block"
+    )
+  fi
+  cands+=("/dev/zvol/$zpool/virtual-machines/$vm.block")
+  local cand
+  for cand in "${cands[@]}"; do
+    if [[ -e "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_vm_disk() {
+  local vm="$1" pool="${2:-}" driver found
+  VM_DISK_IMAGE=""
+  [[ -n "$pool" ]] || pool="$(find_vm_pool "$vm")"
+  [[ -n "$pool" ]] || return 1
+  ATTACHED_POOL="$pool"
+  found="$(find_file_backed_disk "$vm" "$pool" || true)"
+  if [[ -n "$found" ]]; then
+    VM_DISK_IMAGE="$found"
+    printf '%s\n' "$found"
+    return 0
+  fi
+  driver="$(storage_driver "$pool")"
+  case "$driver" in
+    lvm)
+      found="$(find_lvm_block "$vm" "$pool" || true)"
+      if [[ -n "$found" ]]; then
+        VM_DISK_IMAGE="$found"
+        printf '%s\n' "$found"
+        return 0
+      fi
+      die "Could not find LVM block volume for '$vm' in pool '$pool' (expected /dev/<vg>/virtual-machines_<vm>.block from lvm.vg_name)."
+      ;;
+    zfs)
+      found="$(find_zfs_block "$vm" "$pool" || true)"
+      if [[ -n "$found" ]]; then
+        VM_DISK_IMAGE="$found"
+        printf '%s\n' "$found"
+        return 0
+      fi
+      die "Could not find ZFS zvol for '$vm' in pool '$pool' (expected /dev/zvol/<zfs.pool_name>/virtual-machines/<vm>.block)."
+      ;;
+    "")
+      return 1
+      ;;
+    *)
+      die "Unsupported Incus storage driver '$driver' for offline rescue of '$vm'."
+      ;;
+  esac
 }
 
 find_free_nbd() {
@@ -293,13 +481,100 @@ wait_for_partitions() {
   return 0
 }
 
+disk_is_held() {
+  local image="$1"
+  [[ -n "$image" ]] || return 1
+  if [[ -f "$image" ]] && command -v losetup >/dev/null 2>&1; then
+    [[ -n "$(losetup -j "$image" 2>/dev/null || true)" ]] && return 0
+  fi
+  if command -v fuser >/dev/null 2>&1 && fuser "$image" >/dev/null 2>&1; then
+    return 0
+  fi
+  if pgrep -af 'qemu-system|qemu-kvm' 2>/dev/null | grep -F -- "$image" >/dev/null; then
+    return 0
+  fi
+  if pgrep -af qemu-nbd 2>/dev/null | grep -F -- "$image" >/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+assert_disk_free_for_attach() {
+  local image="$1" loops
+  if disk_is_held "$image"; then
+    loops="$(losetup -j "$image" 2>/dev/null || true)"
+    die "Refusing to attach '$image': a process still holds it${loops:+ ($loops)}. Stop the VM completely, then: losetup -d <loop>; qemu-nbd --disconnect /dev/nbdN; umount ${RESCUE_MOUNT_ROOT%/}/<vm>."
+  fi
+}
+
+cleanup_stale_rescue_mount() {
+  local vm="$1" mp
+  mp="$(rescue_mountpoint_for "$vm")"
+  if grep -q " $mp " /proc/mounts 2>/dev/null; then
+    warn "Stale rescue mount $mp found; unmounting leftover from a previous crash."
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null \
+      || die "Could not unmount stale $mp. Manual: umount $mp; losetup -d <loop>; qemu-nbd --disconnect /dev/nbdN."
+  fi
+  rmdir "$mp" 2>/dev/null || true
+}
+
+# After a crash the guest image may still have a leftover loop. Detach it only
+# when qemu is not holding the file; otherwise refuse with manual steps.
+reclaim_stale_loop() {
+  local image="$1" loop
+  [[ -f "$image" ]] || return 0
+  command -v losetup >/dev/null 2>&1 || return 0
+  loop="$(losetup -j "$image" 2>/dev/null | awk -F: 'NR==1 {print $1}')"
+  [[ -n "$loop" ]] || return 0
+  if pgrep -af 'qemu-system|qemu-kvm' 2>/dev/null | grep -F -- "$image" >/dev/null; then
+    die "Refusing to attach '$image': qemu still holds it ($loop). Stop the VM, then: losetup -d $loop."
+  fi
+  warn "Detaching stale loop $loop from $image (previous rescue crash)."
+  losetup -d "$loop" \
+    || die "Could not detach stale $loop. Manual: losetup -d $loop; qemu-nbd --disconnect /dev/nbdN."
+}
+
+activate_lvm_volume() {
+  local spec="$1"
+  command -v lvchange >/dev/null 2>&1 \
+    || die "lvchange is required to activate LVM volume $spec."
+  lvchange -ay "$spec" \
+    || die "Could not activate LVM volume $spec."
+  ATTACHED_LVM="$spec"
+}
+
+is_lvm_vg_lv() {
+  [[ "$1" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$1" != /* ]]
+}
+
+attach_block_device() {
+  local path="$1"
+  if command -v kpartx >/dev/null 2>&1 && kpartx -a -s "$path" >/dev/null 2>&1; then
+    ATTACHED_KPARTX="$path"
+  fi
+  wait_for_partitions "$path"
+  ATTACHED_PARENT="$path"
+}
+
 attach_disk_image() {
-  local image="$1" nbd loop
+  local image="$1" nbd loop path
+  ATTACHED_PARENT=""
+  [[ -n "$image" ]] || die "attach_disk_image: empty image path."
+
+  if is_lvm_vg_lv "$image"; then
+    activate_lvm_volume "$image"
+    path="/dev/$image"
+    [[ -e "$path" ]] || path="/dev/mapper/${image//\//-}"
+    [[ -e "$path" ]] || die "LVM volume $image did not appear after lvchange -ay."
+    assert_disk_free_for_attach "$path"
+    attach_block_device "$path"
+    return 0
+  fi
+
+  assert_disk_free_for_attach "$image"
+
   if [[ -b "$image" ]]; then
-    kpartx -a -s "$image" >/dev/null
-    ATTACHED_KPARTX="$image"
-    wait_for_partitions "$image"
-    printf '%s\n' "$image"
+    attach_block_device "$image"
     return 0
   fi
   [[ -f "$image" ]] || die "Disk image '$image' is not a file or block device."
@@ -307,20 +582,30 @@ attach_disk_image() {
     command -v qemu-nbd >/dev/null 2>&1 \
       || die "qemu-nbd is required to attach qcow2 images (install qemu-utils)."
     nbd="$(find_free_nbd)" || die "No free NBD device. Is the nbd kernel module loaded?"
-    qemu-nbd --connect="$nbd" -f qcow2 "$image" \
-      || die "Could not attach '$image' via qemu-nbd. Is the VM fully stopped?"
+    if [[ "$APPLY" == 1 ]]; then
+      qemu-nbd --connect="$nbd" -f qcow2 --discard=unmap "$image" \
+        || die "Could not attach '$image' via qemu-nbd. Is the VM fully stopped?"
+    else
+      qemu-nbd --connect="$nbd" --read-only -f qcow2 "$image" \
+        || die "Could not attach '$image' read-only via qemu-nbd. Is the VM fully stopped?"
+    fi
     ATTACHED_NBD="$nbd"
     sleep 0.5
     command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 >/dev/null 2>&1 || true
     wait_for_partitions "$nbd"
-    printf '%s\n' "$nbd"
+    ATTACHED_PARENT="$nbd"
     return 0
   fi
-  loop="$(losetup -f --show -P "$image")" \
-    || die "Could not attach '$image' via losetup. Is the VM fully stopped?"
+  if [[ "$APPLY" == 1 ]]; then
+    loop="$(losetup -f --show -P "$image")" \
+      || die "Could not attach '$image' via losetup. Is the VM fully stopped?"
+  else
+    loop="$(losetup -f --show -r -P "$image")" \
+      || die "Could not attach '$image' read-only via losetup. Is the VM fully stopped?"
+  fi
   ATTACHED_LOOP="$loop"
   wait_for_partitions "$loop"
-  printf '%s\n' "$loop"
+  ATTACHED_PARENT="$loop"
 }
 
 fstype_is_guest_root() {
@@ -328,6 +613,21 @@ fstype_is_guest_root() {
     ext2|ext3|ext4|xfs|btrfs) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+ro_mount_opts() {
+  local fstype="$1"
+  local base="ro,nosuid,nodev,noatime"
+  case "$fstype" in
+    ext2|ext3|ext4) printf '%s,noload\n' "$base" ;;
+    xfs) printf '%s,norecovery\n' "$base" ;;
+    btrfs) printf '%s,rescue=nologreplay\n' "$base" ;;
+    *) printf '%s\n' "$base" ;;
+  esac
+}
+
+blk_fstype() {
+  lsblk -ln -no FSTYPE "$1" 2>/dev/null | head -n1
 }
 
 list_candidate_partitions() {
@@ -344,27 +644,47 @@ partition_looks_like_root() {
   [[ -e "$mp/etc/os-release" || -d "$mp/opt/actions-runner" || -d "$mp/home/runner" ]]
 }
 
+try_mount_ro() {
+  local src="$1" dest="$2" fstype="$3" opts
+  opts="$(ro_mount_opts "$fstype")"
+  if mount -o "${opts},nosymfollow" "$src" "$dest" 2>/dev/null; then
+    return 0
+  fi
+  mount -o "$opts" "$src" "$dest"
+}
+
+remount_guest_rw() {
+  local mp="$1"
+  if mount -o remount,rw,nosuid,nodev,noatime,nosymfollow "$mp" 2>/dev/null; then
+    return 0
+  fi
+  mount -o remount,rw,nosuid,nodev,noatime "$mp"
+}
+
 mount_guest_root() {
-  local parent="$1" writable="$2" mp part opts
-  mp="${RESCUE_MOUNT_ROOT}/$$"
+  local parent="${ATTACHED_PARENT:-}" mp part fstype
+  local -a parts=()
+  [[ -n "$parent" ]] || die "mount_guest_root: disk is not attached (empty ATTACHED_PARENT)."
+  [[ -n "$CURRENT_VM" ]] || die "mount_guest_root: CURRENT_VM is empty."
+  mp="$(rescue_mountpoint_for "$CURRENT_VM")"
   mkdir -p "$mp" || die "Could not create mountpoint $mp (is /run full?)."
   MOUNTPOINT="$mp"
-  if [[ "$writable" == 1 ]]; then
-    opts="noatime,nosuid,nodev"
-  else
-    opts="ro,noatime,nosuid,nodev"
-  fi
 
-  local -a parts=()
   mapfile -t parts < <(list_candidate_partitions "$parent")
   if ((${#parts[@]} == 0)); then
     parts=("$parent")
   fi
   for part in "${parts[@]}"; do
     [[ -n "$part" ]] || continue
-    if mount -o "$opts" "$part" "$mp" 2>/dev/null; then
+    fstype="$(blk_fstype "$part")"
+    fstype_is_guest_root "$fstype" || [[ "$part" == "$parent" ]] || continue
+    if try_mount_ro "$part" "$mp" "${fstype:-ext4}"; then
       if partition_looks_like_root "$mp"; then
-        printf '%s\n' "$part"
+        ATTACHED_PARTITION="$part"
+        if [[ "$APPLY" == 1 ]]; then
+          remount_guest_rw "$mp" \
+            || die "Could not remount $mp read-write after a successful read-only probe."
+        fi
         return 0
       fi
       umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
@@ -382,6 +702,8 @@ plan_or_rm_tree_contents() {
     warn "refusing to touch protected path $path"
     return 1
   }
+  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
+    || die "Refusing $path: symlink escape or path is outside $MOUNTPOINT."
   if [[ ! -e "$path" ]]; then
     return 0
   fi
@@ -391,7 +713,7 @@ plan_or_rm_tree_contents() {
   fi
   printf 'removing %s\n' "$path"
   if [[ -d "$path" ]]; then
-    find "$path" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    find -P "$path" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
   else
     rm -f -- "$path"
   fi
@@ -402,6 +724,9 @@ wipe_allowlisted_dir() {
   is_allowlisted_relpath "$rel" || die "Internal error: '$rel' is not allowlisted."
   path="$(guest_abs "$guest" "$rel")"
   is_protected_guest_path "$path" && die "Refusing to wipe protected path $path."
+  [[ -e "$path" ]] || return 0
+  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
+    || die "Refusing $rel: symlink escape or path is outside $MOUNTPOINT."
   [[ -d "$path" ]] || return 0
   plan_or_rm_tree_contents "$path" "allowlisted $rel"
 }
@@ -410,12 +735,16 @@ clean_apt_archives() {
   local guest="$1" path
   path="$(guest_abs "$guest" /var/cache/apt/archives)"
   [[ -d "$path" ]] || return 0
+  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
+    || die "Refusing apt archives: symlink escape or path is outside $MOUNTPOINT."
   if [[ "$APPLY" != 1 ]]; then
     printf 'dry-run: would delete *.deb under %s\n' "$path"
     return 0
   fi
-  find "$path" -xdev -maxdepth 1 -type f -name '*.deb' -delete 2>/dev/null || true
-  find "$path/partial" -xdev -mindepth 1 -delete 2>/dev/null || true
+  find -P "$path" -xdev -maxdepth 1 -type f -name '*.deb' -delete 2>/dev/null || true
+  if [[ -d "$path/partial" ]] && path_is_safe_under_mount "$MOUNTPOINT" "$path/partial"; then
+    find -P "$path/partial" -xdev -mindepth 1 -delete 2>/dev/null || true
+  fi
   printf 'cleaned apt archives under %s\n' "$path"
 }
 
@@ -423,12 +752,14 @@ clean_journals() {
   local guest="$1" path
   path="$(guest_abs "$guest" /var/log/journal)"
   [[ -d "$path" ]] || return 0
+  path_is_safe_under_mount "$MOUNTPOINT" "$path" \
+    || die "Refusing journals: symlink escape or path is outside $MOUNTPOINT."
   if [[ "$APPLY" != 1 ]]; then
     printf 'dry-run: would delete journal files older than %s days under %s\n' \
       "$JOURNAL_MAX_AGE_DAYS" "$path"
     return 0
   fi
-  find "$path" -xdev -type f -mtime "+${JOURNAL_MAX_AGE_DAYS}" -delete 2>/dev/null || true
+  find -P "$path" -xdev -type f -mtime "+${JOURNAL_MAX_AGE_DAYS}" -delete 2>/dev/null || true
   printf 'vacuumed journals older than %s days under %s\n' "$JOURNAL_MAX_AGE_DAYS" "$path"
 }
 
@@ -444,11 +775,15 @@ report_skipped_docker() {
 }
 
 rescue_guest_root() {
-  local guest="$1" vm="${2:-offline}"
+  local guest="${1:-$MOUNTPOINT}" vm="${2:-${CURRENT_VM:-offline}}"
+  assert_guest_mounted
+  [[ "$guest" == "$MOUNTPOINT" ]] \
+    || die "rescue_guest_root: guest root '$guest' does not match MOUNTPOINT '$MOUNTPOINT'."
   wipe_allowlisted_dir "$guest" /opt/actions-runner/_work
   wipe_allowlisted_dir "$guest" /opt/actions-runner/_diag
   wipe_allowlisted_dir "$guest" /home/runner/work
-  if [[ -d "$(guest_abs "$guest" /opt/hostedtoolcache)" ]]; then
+  if [[ -d "$(guest_abs "$guest" /opt/hostedtoolcache)" ]] \
+     && path_is_safe_under_mount "$MOUNTPOINT" "$(guest_abs "$guest" /opt/hostedtoolcache)"; then
     if [[ "$APPLY" == 1 ]]; then
       clean_cache_versions "$(guest_abs "$guest" /opt/hostedtoolcache)" "$CACHE_MAX_AGE_DAYS" 0
     else
@@ -464,40 +799,37 @@ rescue_guest_root() {
 # ---------------------------------------------------------------------------
 # Per-VM rescue
 # ---------------------------------------------------------------------------
-ensure_vm_stopped() {
+prepare_vm_for_attach() {
   local vm="$1" state
   state="$(vm_state "$vm")"
   case "$state" in
     STOPPED) return 0 ;;
     RUNNING)
-      if vm_job_is_active "$vm"; then
-        warn "Skipping '$vm': it is RUNNING a job. Wait, or use cleanup-runner-disks.sh --force while it is up."
-        return 2
-      fi
-      if [[ "$APPLY" != 1 ]]; then
-        printf 'dry-run: would stop idle running VM %s\n' "$vm"
-        return 0
-      fi
-      rescue_log "Stopping idle VM $vm so its disk can be attached."
-      incus stop "$vm" --timeout 60 || incus stop "$vm" --force
+      warn "Skipping '$vm': it is RUNNING. Use: sudo ./cleanup-runner-disks.sh --vm $vm"
+      return 2
       ;;
     ERROR)
       if [[ "$APPLY" != 1 ]]; then
-        printf 'dry-run: would force-stop ERROR VM %s\n' "$vm"
-        return 0
+        printf 'dry-run: would force-stop ERROR VM %s, then attach only if state becomes STOPPED.\n' "$vm"
+        return 2
       fi
-      rescue_log "Force-stopping ERROR VM $vm to clear stale QEMU state."
-      incus stop "$vm" --force >/dev/null 2>&1 || true
+      rescue_log "Force-stopping ERROR VM $vm."
+      incus stop "$vm" --force \
+        || die "incus stop --force failed for '$vm'; refusing to attach a disk that may still be in use."
+      return 0
       ;;
     *)
-      if [[ "$APPLY" != 1 ]]; then
-        printf 'dry-run: would force-stop %s (state %s)\n' "$vm" "${state:-unknown}"
-        return 0
-      fi
-      warn "'$vm' is ${state:-unknown}; force-stopping before attach."
-      incus stop "$vm" --force >/dev/null 2>&1 || true
+      warn "Skipping '$vm': state is ${state:-unknown} (need STOPPED, or ERROR with --apply)."
+      return 2
       ;;
   esac
+}
+
+require_stopped_for_attach() {
+  local vm="$1" state
+  state="$(vm_state "$vm")"
+  [[ "$state" == STOPPED ]] \
+    || die "'$vm' is ${state:-unknown}; refusing to attach (must be exactly STOPPED)."
 }
 
 start_vm_after_rescue() {
@@ -519,36 +851,50 @@ start_vm_after_rescue() {
   fi
 }
 
+trim_pool_and_report() {
+  local pool="${ATTACHED_POOL:-}" pool_dir
+  [[ -n "$pool" ]] || return 0
+  pool_dir="$INCUS_STORAGE_ROOT/$pool"
+  if [[ -d "$pool_dir" ]] && command -v fstrim >/dev/null 2>&1; then
+    fstrim -v "$pool_dir" || warn "fstrim failed on pool mount $pool_dir."
+  fi
+  print_pool_backing_usage After "$pool"
+}
+
 rescue_vm() {
-  local vm="$1" state disk parent part rc
+  local vm="$1" state disk rc
+  CURRENT_VM="$vm"
   assert_owned_runner_vm "$vm"
   state="$(vm_state "$vm")"
   rescue_log "Target VM: $vm (state ${state:-unknown})"
   print_host_df Before
 
-  ensure_vm_stopped "$vm" && rc=0 || rc=$?
+  prepare_vm_for_attach "$vm" && rc=0 || rc=$?
   ((rc != 2)) || return 0
 
-  disk="$(find_vm_disk "$vm")" || {
+  # Do not wrap find_vm_disk in $(...): it sets ATTACHED_POOL in this shell.
+  find_vm_disk "$vm" >/dev/null || {
+    warn "Could not locate the root disk for '$vm' under $INCUS_STORAGE_ROOT."
+    return 1
+  }
+  disk="$VM_DISK_IMAGE"
+  [[ -n "$disk" ]] || {
     warn "Could not locate the root disk for '$vm' under $INCUS_STORAGE_ROOT."
     return 1
   }
   printf 'Disk image: %s\n' "$disk"
+  print_pool_backing_usage Before "${ATTACHED_POOL:-}"
 
-  if [[ "$APPLY" != 1 ]]; then
-    local attach_state
-    attach_state="$(vm_state "$vm")"
-    if [[ "$attach_state" != STOPPED ]]; then
-      printf 'dry-run: VM is %s; not attaching the disk. Pass --apply to force-stop, attach, and delete allowlisted data.\n' \
-        "${attach_state:-unknown}"
-      print_host_df After
-      return 0
-    fi
-  fi
+  cleanup_stale_rescue_mount "$vm"
+  reclaim_stale_loop "$disk"
+  require_stopped_for_attach "$vm"
+  assert_disk_free_for_attach "$disk"
 
-  parent="$(attach_disk_image "$disk")"
-  part="$(mount_guest_root "$parent" "$APPLY")"
-  printf 'Mounted %s at %s\n' "$part" "$MOUNTPOINT"
+  # Set attach globals in this shell. Do not wrap these in $(...).
+  attach_disk_image "$disk"
+  mount_guest_root
+  printf 'Mounted %s at %s\n' "${ATTACHED_PARTITION:-?}" "$MOUNTPOINT"
+  assert_guest_mounted
 
   rescue_guest_root "$MOUNTPOINT" "$vm"
 
@@ -558,8 +904,9 @@ rescue_vm() {
     else
       warn "fstrim is not installed; released guest blocks may stay allocated in the pool file."
     fi
+    trim_pool_and_report
   else
-    printf 'dry-run: would fstrim %s\n' "$MOUNTPOINT"
+    printf 'dry-run: would fstrim %s and the Incus pool mount\n' "$MOUNTPOINT"
   fi
 
   detach_disk
@@ -573,15 +920,26 @@ rescue_vm() {
 }
 
 rescue_all_owned() {
-  local vm found=0
+  local vm found=0 failed=0
   local -a instances=()
   mapfile -t instances < <(discover_owned_runner_vms)
   for vm in "${instances[@]}"; do
     [[ -n "$vm" ]] || continue
     found=1
-    rescue_vm "$vm" || warn "Rescue of '$vm' failed; continuing with remaining VMs."
+    # Own trap per VM so die/failure cannot skip detach, and so a failed VM
+    # cannot disable set -e for the rest of the run.
+    if (
+      trap detach_disk EXIT
+      rescue_vm "$vm"
+    ); then
+      :
+    else
+      warn "Rescue of '$vm' failed."
+      failed=1
+    fi
   done
   [[ "$found" == 1 ]] || warn "No provisioner-owned runner VMs were found in the current Incus project."
+  ((failed == 0))
 }
 
 main() {
@@ -590,14 +948,7 @@ main() {
   trap detach_disk EXIT
   command -v incus >/dev/null 2>&1 || die "Incus is not installed."
   incus admin waitready --timeout=60
-
-  local root_pct
-  root_pct="$(host_mount_percent /)"
-  if host_is_critically_low; then
-    warn "Host disk is at least ${HOST_CRITICAL_PERCENT}% full. Rescue avoids large temp files and uses ${RESCUE_MOUNT_ROOT} (tmpfs)."
-  elif [[ "$root_pct" =~ ^[0-9]+$ ]] && ((root_pct >= HOST_WARN_PERCENT)); then
-    warn "Host root is ${root_pct}% full (warning threshold ${HOST_WARN_PERCENT}%)."
-  fi
+  warn_near_zero_space
 
   case "$MODE" in
     vm) rescue_vm "$TARGET_VM" ;;

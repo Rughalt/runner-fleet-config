@@ -158,6 +158,7 @@ done
 
 [[ "$REPLACE_OFFLINE_RUNNER" == 1 ]] && REPLACE_REMOTE=1
 [[ -z "$ONLY_VM" || $DO_INCUS == 1 ]] || die "--vm cannot be combined with --local/--potato."
+[[ "$MIN_HOST_FREE_GIB" =~ ^[1-9][0-9]*$ ]] || die "MIN_HOST_FREE_GIB must be a positive integer."
 [[ $EUID -eq 0 ]] || die "Run this script as root (sudo)."
 
 plan() { # describe an action without doing it
@@ -402,19 +403,15 @@ host_is_critically_low() {
 }
 
 # When the host itself is nearly full, growing the loop pool makes the
-# incident worse. Reclaim disposable guest data first (live cleanup for
-# RUNNING VMs, offline rescue for STOPPED/ERROR).
+# incident worse. Print the offline rescue command (never run it unattended:
+# it must not touch RUNNING VMs) and reclaim disposable data on live VMs.
 maybe_reclaim_host_space() {
   host_is_critically_low || return 0
-  warn "Host disk is at least ${HOST_CRITICAL_PERCENT}% full; skipping pool growth and reclaiming guest disposable data first."
-  if plan "would run rescue-runner-disks.sh --apply then cleanup-runner-disks.sh --incus."; then
-    printf '    offline ERROR/STOPPED: sudo ./rescue-runner-disks.sh --apply\n' >&2
-    printf '    live: sudo ./cleanup-runner-disks.sh --incus\n' >&2
+  warn "Host disk is at least ${HOST_CRITICAL_PERCENT}% full; skipping pool growth. Offline rescue is not run unattended."
+  printf '    offline ERROR/STOPPED (review, then apply; never on RUNNING VMs): sudo ./rescue-runner-disks.sh --apply\n' >&2
+  printf '    live: sudo ./cleanup-runner-disks.sh --incus\n' >&2
+  if plan "would run cleanup-runner-disks.sh --incus on RUNNING VMs."; then
     return 0
-  fi
-  if [[ -x "$SCRIPT_DIR/rescue-runner-disks.sh" ]]; then
-    "$SCRIPT_DIR/rescue-runner-disks.sh" --apply \
-      || warn "Offline rescue reported errors; continuing with live cleanup."
   fi
   if [[ -x "$SCRIPT_DIR/cleanup-runner-disks.sh" ]]; then
     "$SCRIPT_DIR/cleanup-runner-disks.sh" --incus \

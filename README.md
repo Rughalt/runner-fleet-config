@@ -311,9 +311,15 @@ to the host, then detach. Runner registration files (`.runner`, `.credentials*`)
 and Docker volumes are never touched. Docker overlay/buildkit is skipped as
 unsafe offline; prune it with the live cleaner after the VM is bootable.
 
-Default is dry-run. The host mountpoint lives on tmpfs (`/run`), so the script
-still works when `/` has near-zero free space (no large temp files, no volume
-export).
+Default is dry-run (read-only attach and mount). The host mountpoint lives on
+tmpfs (`/run`), so the script still works when `/` has near-zero free space
+(no large temp files, no volume export). If the host is already critically
+full, free a few hundred MB first so mount/nbd metadata can be allocated.
+
+Rescue attaches a STOPPED disk only. RUNNING VMs are skipped — use
+`cleanup-runner-disks.sh`. ERROR VMs are force-stopped only with `--apply`,
+and attach proceeds only after the instance is exactly STOPPED. Rescue cannot
+help if the Incus pool filesystem itself fails to mount.
 
 ```bash
 sudo ./rescue-runner-disks.sh
@@ -330,9 +336,10 @@ reclaim Docker space that rescue left alone:
 sudo ./cleanup-runner-disks.sh --vm selee-trotter-01 --aggressive
 ```
 
-`heal-runners.sh` does the same pairing on its own when the host is at least
-95% full: it skips pool growth (growing a loop image would fill `/` further),
-runs offline rescue first, then live cleanup on still-running VMs.
+`heal-runners.sh` skips pool growth when the host is at least 95% full (growing
+a loop image would fill `/` further) and prints the offline rescue command. It
+does not run `rescue-runner-disks.sh --apply` unattended. Live cleanup of
+RUNNING VMs still uses `cleanup-runner-disks.sh`.
 
 New loop-backed pools and `resize-runner-storage.sh` keep a host free-space
 reserve (`MIN_HOST_FREE_GIB`, 12 GiB by default). `runner-fleet-status.sh`
