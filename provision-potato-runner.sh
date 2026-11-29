@@ -519,7 +519,7 @@ install_forgejo_runner() {
     --data "$(jq -cn --arg name "$RUNNER_NAME" '{name:$name,description:"Direct Ubuntu host managed by runner-fleet-config",ephemeral:false}')")"
   uuid="$(jq -er '.uuid' <<<"$identity")"; token="$(jq -er '.token' <<<"$identity")"
   jq -n --arg url "$FORGEJO_URL" --arg uuid "$uuid" --arg token "$token" --arg labels "$FORGEJO_LABELS" \
-    --arg cache "${runner_home}/.cache/act" '{
+    --arg cache "${runner_home}/.cache/actcache" '{
     log:{level:"info"}, runner:{capacity:1,labels:($labels|split(","))},
     cache:{enabled:true, dir:$cache},
     container:{docker_host:"unix:///var/run/docker.sock"},

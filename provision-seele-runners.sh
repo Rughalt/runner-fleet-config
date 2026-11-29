@@ -1496,6 +1496,7 @@ fingerprint="$(GNUPGHOME="$tmp/gnupg" gpg --batch --with-colons --fingerprint \
 install -o root -g root -m 0755 "$tmp/$asset" /usr/local/bin/forgejo-runner
 install -o runner -g runner -m 0600 /run/forgejo-runner-config.json /home/runner/runner-config.yml
 install -d -o runner -g runner -m 0755 /home/runner/.cache/act
+install -d -o runner -g runner -m 0755 /home/runner/.cache/actcache
 
 cat >/etc/systemd/system/forgejo-runner.service <<'UNIT'
 [Unit]
@@ -1567,7 +1568,7 @@ ensure_forgejo_runner_vm() {
   token="$(jq -er '.token' <<<"$identity")"
 
   jq -n --arg url "$FORGEJO_URL" --arg uuid "$uuid" --arg token "$token" \
-    --arg labels "$FORGEJO_LABELS" --arg cache /home/runner/.cache/act '{
+    --arg labels "$FORGEJO_LABELS" --arg cache /home/runner/.cache/actcache '{
       log: {level: "info"},
       runner: {capacity: 1, labels: ($labels | split(","))},
       cache: {enabled: true, dir: $cache},

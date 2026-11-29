@@ -11,6 +11,7 @@ AGGRESSIVE=0
 DRY_RUN=0
 ANALYZE=0
 FORCE=0
+NO_EMERGENCY=0
 INCLUDE_HOST_DOCKER=0
 INCLUDE_VOLUMES=0
 readonly EMERGENCY_DISK_PERCENT=98
@@ -53,6 +54,9 @@ Options:
                          target, and restart its runner afterwards even when
                          the runner was stopped before. A runner whose disk is
                          still at least 98% full stays offline.
+  --no-emergency         Never terminate a job. Skip busy VMs and VMs at
+                         98%+ full, and print the emergency command instead.
+                         --force still wins if both are passed.
   --include-host-docker  Permit Docker pruning on a direct potato host. Without
                          this flag, local cleanup never touches host Docker.
   --include-volumes      Also prune unused Docker volumes. This is never implied
@@ -72,6 +76,7 @@ parse_args() {
   DRY_RUN=0
   ANALYZE=0
   FORCE=0
+  NO_EMERGENCY=0
   INCLUDE_HOST_DOCKER=0
   INCLUDE_VOLUMES=0
   while (($#)); do
@@ -87,6 +92,7 @@ parse_args() {
       --analyze) ANALYZE=1; shift ;;
       --aggressive) AGGRESSIVE=1; shift ;;
       --force) FORCE=1; shift ;;
+      --no-emergency) NO_EMERGENCY=1; shift ;;
       --include-host-docker) INCLUDE_HOST_DOCKER=1; shift ;;
       --include-volumes) INCLUDE_VOLUMES=1; shift ;;
       --help|-h) usage; exit 0 ;;
@@ -123,6 +129,18 @@ CONSTANTS
 
 write_cleanup_helpers() {
   cat <<'HELPERS'
+# Potato state user when present; otherwise the guest `runner` account.
+runner_identity() {
+  RUNNER_ACCT=runner
+  if [[ -s /etc/runner-fleet-config/potato-runner.json ]] && command -v jq >/dev/null 2>&1; then
+    local u
+    u="$(jq -r '.user // empty' /etc/runner-fleet-config/potato-runner.json 2>/dev/null || true)"
+    [[ -n "$u" ]] && RUNNER_ACCT="$u"
+  fi
+  RUNNER_HOME="$(getent passwd "$RUNNER_ACCT" 2>/dev/null | cut -d: -f6 || true)"
+  [[ -n "$RUNNER_HOME" ]] || RUNNER_HOME="/home/${RUNNER_ACCT}"
+}
+
 # Docker reports human sizes; the estimates need bytes.
 to_bytes() {
   awk -v value="$1" 'BEGIN {
@@ -304,26 +322,73 @@ clean_diag_logs() {
   find "$diag_dir" -mindepth 1 -maxdepth 1 -type d -empty -delete
 }
 
-# Age-then-size cap for Forgejo/act cache trees. Oldest files go first after
-# the age pass; a max_bytes of 0 means "age only". Never follows mounts.
+# Age-then-size cap for Forgejo/act cache trees. Evicts whole top-level
+# entries (directories or blob files) by newest mtime, oldest first. Never
+# deletes *.db, never deletes files inside a kept tree (git clones, action
+# trees). Sizes are computed once. A max_bytes of 0 means "age only".
+# Never follows mounts.
 clean_sized_cache() {
-  local root="$1" age_days="$2" max_bytes="$3" used file
+  local root="$1" age_days="$2" max_bytes="$3"
+  local entry name newest size used=0 now cutoff rec mtime rest
+  local -a keys=() kept=()
   [[ -d "$root" ]] || return 0
   [[ "$age_days" =~ ^[0-9]+$ && "$max_bytes" =~ ^[0-9]+$ ]] || return 0
-  find "$root" -xdev \( -type f -o -type l \) -mtime "+${age_days}" -delete 2>/dev/null || true
-  find "$root" -xdev -depth -mindepth 1 -type d -empty -delete 2>/dev/null || true
+  now="$(date +%s)"
+  cutoff=$((now - age_days * 86400))
+  ((cutoff > 0)) || cutoff=0
+
+  while IFS= read -r -d '' entry; do
+    name="$(basename -- "$entry")"
+    case "$name" in
+      *.db) continue ;;
+    esac
+    if [[ -d "$entry" && ! -L "$entry" ]]; then
+      newest="$(find "$entry" -xdev -printf '%T@\n' 2>/dev/null | sort -n | tail -n1)"
+      newest="${newest%.*}"
+      [[ "$newest" =~ ^[0-9]+$ ]] || newest="$(stat -c %Y "$entry" 2>/dev/null || echo 0)"
+      size="$(find "$entry" -xdev -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {printf "%d", s+0}')"
+    else
+      newest="$(stat -c %Y "$entry" 2>/dev/null || echo 0)"
+      size="$(stat -c %s "$entry" 2>/dev/null || echo 0)"
+    fi
+    [[ "$newest" =~ ^[0-9]+$ ]] || newest=0
+    [[ "$size" =~ ^[0-9]+$ ]] || size=0
+    keys+=("${newest}|${size}|${entry}")
+  done < <(find "$root" -xdev -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) -print0)
+
+  for rec in "${keys[@]}"; do
+    mtime="${rec%%|*}"
+    rest="${rec#*|}"
+    size="${rest%%|*}"
+    entry="${rest#*|}"
+    if ((age_days > 0 && mtime < cutoff)); then
+      rm -rf -- "$entry" || true
+    else
+      kept+=("$rec")
+      used=$((used + size))
+    fi
+  done
+
   ((max_bytes > 0)) || return 0
-  used="$(find "$root" -xdev -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {printf "%d", s+0}')"
-  [[ "$used" =~ ^[0-9]+$ ]] || return 0
   ((used > max_bytes)) || return 0
-  while IFS= read -r file; do
-    [[ -n "$file" && -e "$file" ]] || continue
-    rm -f -- "$file" || true
-    used="$(find "$root" -xdev -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {printf "%d", s+0}')"
-    [[ "$used" =~ ^[0-9]+$ ]] || break
+  ((${#kept[@]} > 0)) || return 0
+
+  local -a sorted_kept=()
+  while IFS= read -r rec; do
+    [[ -n "$rec" ]] && sorted_kept+=("$rec")
+  done < <(printf '%s\n' "${kept[@]}" | sort -t'|' -n -k1,1)
+  for rec in "${sorted_kept[@]}"; do
     ((used > max_bytes)) || break
-  done < <(find "$root" -xdev -type f -printf '%T@\t%p\n' 2>/dev/null | sort -n | cut -f2-)
-  find "$root" -xdev -depth -mindepth 1 -type d -empty -delete 2>/dev/null || true
+    rest="${rec#*|}"
+    size="${rest%%|*}"
+    entry="${rest#*|}"
+    name="$(basename -- "$entry")"
+    case "$name" in
+      *.db) continue ;;
+    esac
+    rm -rf -- "$entry" || true
+    used=$((used - size))
+  done
 }
 HELPERS
 }
@@ -346,9 +411,11 @@ write_daily_cleanup_script() {
 exec 9>/run/runner-daily-cleanup.lock
 flock -n 9 || exit 0
 
+runner_identity
+
 # Never compete with a GitHub worker or a running Forgejo/Docker job. A
 # persistent timer will try again after the next daily trigger.
-if pgrep -u runner -f 'Runner.Worker' >/dev/null 2>&1 \
+if pgrep -u "$RUNNER_ACCT" -f 'Runner.Worker' >/dev/null 2>&1 \
    || docker ps -q | grep -q .; then
   exit 0
 fi
@@ -356,6 +423,7 @@ fi
 # Docker never prunes running containers or resources currently referenced by
 # them. Volumes are excluded unless the operator opted in explicitly, because
 # an unattached volume can still hold real data.
+# image prune --filter until= is image creation time, not last access.
 docker container prune -f --filter 'until=24h'
 docker network prune -f --filter 'until=24h'
 docker image prune -af --filter 'until=168h'
@@ -372,7 +440,7 @@ if [[ "$pct" =~ ^[0-9]+$ ]] && ((pct >= DISK_THRESHOLD_PERCENT)); then
     || docker builder prune -af
 fi
 
-for root in /opt/actions-runner/_work /home/runner/work; do
+for root in /opt/actions-runner/_work "${RUNNER_HOME}/work"; do
   clean_workspaces "$root" 1 0
   clean_temp "${root}/_temp" 1 0
   clean_cache_versions "${root}/_actions" 30 0
@@ -380,15 +448,16 @@ for root in /opt/actions-runner/_work /home/runner/work; do
 done
 clean_cache_versions /opt/hostedtoolcache 30 0
 clean_diag_logs /opt/actions-runner/_diag 7 0
-clean_sized_cache /home/runner/.cache/act "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
-clean_sized_cache /home/runner/.cache/actcache "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+clean_sized_cache "${RUNNER_HOME}/.cache/act" "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+clean_sized_cache "${RUNNER_HOME}/.cache/actcache" "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
 
 if command -v go >/dev/null 2>&1; then
-  runuser -u runner -- go clean -cache -testcache || true
+  runuser -u "$RUNNER_ACCT" -- go clean -cache -testcache || true
 fi
 
 apt-get clean
 journalctl --vacuum-time=7d >/dev/null
+sync -f / || true
 fstrim -av || true
 DAILY
   } >"$destination"
@@ -411,6 +480,9 @@ work_dir="$3"
 diag_dir="$4"
 age_days="$5"
 
+runner_identity
+
+# image prune --filter until= is image creation time, not last access.
 if [[ "$aggressive" == 1 ]]; then
   docker container prune -f
   docker network prune -f
@@ -441,14 +513,15 @@ clean_cache_versions "${work_dir}/_actions" "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_cache_versions "${work_dir}/_tool" "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_cache_versions /opt/hostedtoolcache "$CACHE_MAX_AGE_DAYS" "$aggressive"
 clean_diag_logs "$diag_dir" "$DIAG_MAX_AGE_DAYS" "$aggressive"
-clean_sized_cache /home/runner/.cache/act "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
-clean_sized_cache /home/runner/.cache/actcache "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+clean_sized_cache "${RUNNER_HOME}/.cache/act" "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
+clean_sized_cache "${RUNNER_HOME}/.cache/actcache" "$ACT_CACHE_MAX_AGE_DAYS" "$ACT_CACHE_MAX_BYTES"
 
 if command -v go >/dev/null 2>&1; then
-  runuser -u runner -- go clean -cache -testcache || true
+  runuser -u "$RUNNER_ACCT" -- go clean -cache -testcache || true
 fi
 apt-get clean
 journalctl --vacuum-time=7d >/dev/null
+sync -f / || true
 fstrim -av || true
 GUEST
   } >"$destination"
@@ -1037,6 +1110,7 @@ analyze_all_incus() {
 # ---------------------------------------------------------------------------
 clean_docker() {
   local aggressive="$1" include_volumes="$2"
+  # image prune --filter until= is image creation time, not last access.
   if [[ "$aggressive" == 1 ]]; then
     docker container prune -f
     docker network prune -f
@@ -1067,6 +1141,10 @@ cleanup_vm() {
   fi
   before_pct="$(vm_root_percent "$vm" || true)"
   if [[ "$before_pct" =~ ^[0-9]+$ ]] && ((before_pct >= EMERGENCY_DISK_PERCENT)); then
+    if [[ "$NO_EMERGENCY" == 1 && "$FORCE" != 1 ]]; then
+      warn "Skipping '$vm': root filesystem is ${before_pct}% full (--no-emergency). Emergency cleanup would terminate a job. Use: sudo ./cleanup-runner-disks.sh --vm $vm"
+      return
+    fi
     emergency=1
     cleanup_aggressive=1
   fi
@@ -1142,15 +1220,19 @@ cleanup_vm() {
       2>&1 | tee "$cleanup_log"; then
     cleanup_ok=1
   elif grep -Eqi 'no space left on device|ENOSPC' "$cleanup_log"; then
-    warn "'$vm' reported ENOSPC; killing the runner job and retrying cleanup once."
-    emergency=1
-    cleanup_aggressive=1
-    kill_vm_work "$vm" "$service" "Emergency cleanup"
-    : >"$cleanup_log"
-    if incus exec "$vm" -- bash /run/runner-disk-cleanup "$cleanup_aggressive" "$INCLUDE_VOLUMES" \
-        "$work_dir" "$diag_dir" "$WORKSPACE_MAX_AGE_DAYS" \
-        2>&1 | tee "$cleanup_log"; then
-      cleanup_ok=1
+    if [[ "$NO_EMERGENCY" == 1 && "$FORCE" != 1 ]]; then
+      warn "'$vm' reported ENOSPC (--no-emergency); not killing the job. Use: sudo ./cleanup-runner-disks.sh --vm $vm"
+    else
+      warn "'$vm' reported ENOSPC; killing the runner job and retrying cleanup once."
+      emergency=1
+      cleanup_aggressive=1
+      kill_vm_work "$vm" "$service" "Emergency cleanup"
+      : >"$cleanup_log"
+      if incus exec "$vm" -- bash /run/runner-disk-cleanup "$cleanup_aggressive" "$INCLUDE_VOLUMES" \
+          "$work_dir" "$diag_dir" "$WORKSPACE_MAX_AGE_DAYS" \
+          2>&1 | tee "$cleanup_log"; then
+        cleanup_ok=1
+      fi
     fi
   fi
   rm -f -- "$cleanup_log"

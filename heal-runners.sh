@@ -59,6 +59,7 @@ FORGEJO_LABELS="${FORGEJO_LABELS:-docker:docker://node:20-bookworm}"
 REPLACE_OFFLINE_RUNNER="${REPLACE_OFFLINE_RUNNER:-0}"
 MIN_HOST_FREE_GIB="${MIN_HOST_FREE_GIB:-12}"
 readonly HOST_RECLAIM_PERCENT=85
+readonly HOST_POOL_GROW_PERCENT=90
 readonly HOST_CRITICAL_PERCENT=95
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
@@ -295,7 +296,7 @@ forgejo_new_identity() { # $1=name, $2=description -> {uuid, token, id}
 
 forgejo_runner_config() { # $1=uuid $2=token $3=labels [$4=cache dir] -> runner-config.yml (JSON)
   jq -n --arg url "$FORGEJO_URL" --arg uuid "$1" --arg token "$2" --arg labels "$3" \
-    --arg cache "${4:-/home/runner/.cache/act}" '{
+    --arg cache "${4:-/home/runner/.cache/actcache}" '{
     log: {level: "info"},
     runner: {capacity: 1, labels: ($labels | split(","))},
     cache: {enabled: true, dir: $cache},
@@ -441,13 +442,35 @@ maybe_reclaim_host_space() {
   host_or_pool_over_reclaim || return 0
   warn "Host or Incus pool is at least ${HOST_RECLAIM_PERCENT}% full; cleaning RUNNING VMs automatically."
   printf '    offline ERROR/STOPPED (review, then apply; never on RUNNING VMs): sudo ./rescue-runner-disks.sh --apply\n' >&2
-  if plan "would run cleanup-runner-disks.sh --incus on RUNNING VMs."; then
+  if plan "would run cleanup-runner-disks.sh --incus --no-emergency on RUNNING VMs."; then
+    fstrim_loop_backed_pools
     return 0
   fi
   if [[ -x "$SCRIPT_DIR/cleanup-runner-disks.sh" ]]; then
-    "$SCRIPT_DIR/cleanup-runner-disks.sh" --incus \
+    "$SCRIPT_DIR/cleanup-runner-disks.sh" --incus --no-emergency \
       || warn "Live guest cleanup failed."
   fi
+  fstrim_loop_backed_pools
+}
+
+# After guest cleanup, discard unused blocks from loop-backed Incus pools so
+# the backing file (seele-cow.img) can actually shrink.
+fstrim_loop_backed_pools() {
+  local pool pool_dir src
+  command -v incus >/dev/null 2>&1 || return 0
+  command -v fstrim >/dev/null 2>&1 || return 0
+  while IFS= read -r pool; do
+    [[ -n "$pool" ]] || continue
+    src="$(incus storage get "$pool" source </dev/null 2>/dev/null || true)"
+    [[ -n "$src" && -f "$src" ]] || continue
+    pool_dir="/var/lib/incus/storage-pools/$pool"
+    [[ -d "$pool_dir" ]] || continue
+    if plan "would sync -f and fstrim -v $pool_dir so the loop image can shrink."; then
+      continue
+    fi
+    sync -f "$pool_dir" || warn "sync -f failed on pool mount $pool_dir."
+    fstrim -v "$pool_dir" || warn "fstrim failed on pool mount $pool_dir."
+  done < <(incus storage list --format csv -c n 2>/dev/null)
 }
 
 # A loop-backed pool that ran out of room can only be healed by growing it;
@@ -497,7 +520,7 @@ report_pool_pressure() {
     pool_dir="/var/lib/incus/storage-pools/$pool"
     [[ -d "$pool_dir" ]] || continue
     read -r pct size avail < <(df -h --output=pcent,size,avail "$pool_dir" 2>/dev/null | awk 'NR==2 {print $1, $2, $3}')
-    [[ "${pct%\%}" =~ ^[0-9]+$ && "${pct%\%}" -ge $HOST_RECLAIM_PERCENT ]] || continue
+    [[ "${pct%\%}" =~ ^[0-9]+$ && "${pct%\%}" -ge $HOST_POOL_GROW_PERCENT ]] || continue
     warn "Incus pool '$pool' is $pct full ($avail available of $size)."
     maybe_grow_pool "$pool"
     printf '    free running VMs: sudo ./cleanup-runner-disks.sh\n' >&2
@@ -1040,7 +1063,7 @@ repair_potato() {
   runner_group="$(id -gn "$user")"
   local runner_home
   runner_home="$(getent passwd "$user" | cut -d: -f6)"
-  forgejo_runner_config "$uuid" "$token" "$labels" "${runner_home}/.cache/act" >"$POTATO_FORGEJO_CONFIG"
+  forgejo_runner_config "$uuid" "$token" "$labels" "${runner_home}/.cache/actcache" >"$POTATO_FORGEJO_CONFIG"
   chmod 0640 "$POTATO_FORGEJO_CONFIG"; chown root:"$runner_group" "$POTATO_FORGEJO_CONFIG"
   identity=""; uuid=""; token=""
 
@@ -1124,11 +1147,11 @@ main() {
   fi
   if ((DO_INCUS == 1)); then
     incus admin waitready --timeout=60
-    maybe_reclaim_host_space
-    report_pool_pressure
     mkdir -p /run/lock
     exec 9>/run/lock/seele-runners.lock
     flock -n 9 || die "The runner provisioner or another maintenance run is active. Stop it or wait for it to finish."
+    maybe_reclaim_host_space
+    report_pool_pressure
 
     # Warm the remote runner lists once (best effort): the discovery loop runs
     # in a subshell that inherits these caches, so each list is fetched once.

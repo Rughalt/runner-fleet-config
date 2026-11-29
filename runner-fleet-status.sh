@@ -103,7 +103,7 @@ disk_limits_flags() {
      && jq -e '.builder.gc.enabled == true' /etc/docker/daemon.json >/dev/null 2>&1; then
     gc=yes
   fi
-  [[ -x /usr/local/sbin/runner-job-cleanup ]] && job=yes
+  [[ -x /usr/local/sbin/runner-job-cleanup.sh ]] && job=yes
   if [[ -e /opt/actions-runner/.runner ]]; then
     if grep -q '^ACTIONS_RUNNER_HOOK_JOB_COMPLETED=' /opt/actions-runner/.env 2>/dev/null; then
       hook=yes
@@ -132,7 +132,7 @@ disk_limits_flags_vm() {
        && jq -e ".builder.gc.enabled == true" /etc/docker/daemon.json >/dev/null 2>&1; then
       gc=yes
     fi
-    [ -x /usr/local/sbin/runner-job-cleanup ] && job=yes
+    [ -x /usr/local/sbin/runner-job-cleanup.sh ] && job=yes
     if [ -e /opt/actions-runner/.runner ]; then
       if grep -q "^ACTIONS_RUNNER_HOOK_JOB_COMPLETED=" /opt/actions-runner/.env 2>/dev/null; then
         hook=yes
@@ -342,7 +342,7 @@ print_local_runner() {
 warn_missing_limits() {
   local label="$1" provider="$2" flags="$3"
   [[ "$flags" == *'gc=yes'* ]] || WARNINGS+=("🟠 $label missing Docker builder GC (apply-docker-limits.sh)")
-  [[ "$flags" == *'job=yes'* ]] || WARNINGS+=("🟠 $label missing /usr/local/sbin/runner-job-cleanup")
+  [[ "$flags" == *'job=yes'* ]] || WARNINGS+=("🟠 $label missing /usr/local/sbin/runner-job-cleanup.sh")
   [[ "$flags" == *'fstrim=yes'* ]] || WARNINGS+=("🟠 $label fstrim.timer is not enabled")
   [[ "$flags" == *'daily=yes'* ]] || WARNINGS+=("🟠 $label runner-daily-cleanup.timer is not enabled")
   if [[ "$provider" == github || "$provider" == github-runner-v1 || "$provider" == runner-v1 ]]; then

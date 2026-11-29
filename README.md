@@ -47,8 +47,9 @@ a version directory is removed together with its `.complete` marker, and nested
 an Ubuntu machine that already has a working Docker daemon. It does not use
 Incus and never installs, removes, or prunes host Docker. After the runner is
 registered it runs `apply-docker-limits.sh`, which merges builder GC and
-json-file log rotation into `/etc/docker/daemon.json` without clobbering other
-keys and restarts Docker only when no containers are running. Because
+json-file/local log rotation into `/etc/docker/daemon.json` without clobbering
+other keys (existing log-drivers other than json-file/local are left alone) and
+restarts Docker only when no runner job or containers are running. Because
 the runner user belongs to the Docker group, treat it as root-equivalent and run
 only trusted workflows on this machine.
 
@@ -322,39 +323,55 @@ guest until this retrofit (or a rebuild) runs.
 
 What it installs:
 
-1. **Per-job / idle Docker cleanup** — `/usr/local/sbin/runner-job-cleanup`
-   runs `docker container prune`, dangling `docker image prune`, and
-   `docker builder prune --keep-storage 2GB`. It never prunes volumes and never
-   kills running containers. GitHub Actions runners set
-   `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` in `/opt/actions-runner/.env` (the
-   runner reads hooks from that file; `runsvc.sh` sets `PATH` from `.path`, so
-   the hook script prefixes a safe PATH). Forgejo Runner has no post-job hook:
+1. **Per-job / idle Docker cleanup** — `/usr/local/sbin/runner-job-cleanup.sh`
+   (the `.sh` suffix is required: `actions/runner` rejects hook scripts without
+   `.sh`/`.ps1`/`.js`) runs `docker container prune`, dangling
+   `docker image prune`, and `docker builder prune --keep-storage 2GB`, each
+   wrapped in `timeout 300`. It never prunes volumes and never kills running
+   containers. GitHub Actions runners set `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`
+   in `/opt/actions-runner/.env` (the runner reads hooks from that file;
+   `runsvc.sh` sets `PATH` from `.path`, so the hook script prefixes a safe
+   PATH). A pre-existing hook that already points somewhere else is left
+   unchanged. An older install that used `/usr/local/sbin/runner-job-cleanup`
+   (no extension) is migrated. Forgejo Runner has no post-job hook:
    `runner-idle-cleanup.timer` runs the same script with `--if-idle` every 15
-   minutes and exits immediately while `Runner.Worker` or any container is
-   running. The GitHub hook never fails the job if prune commands error.
+   minutes, skips while `Runner.Worker` or any container is running, and prunes
+   only containers older than 10 minutes. The GitHub hook never fails the job
+   if prune commands error.
 2. **Docker daemon limits** — merges into `/etc/docker/daemon.json` without
    replacing other keys:
-   `"builder":{"gc":{"enabled":true,"defaultKeepStorage":"5GB"}}` and
-   `log-driver` `json-file` with `max-size=10m` / `max-file=3`. Invalid JSON is
-   left untouched. Docker is restarted only when no containers are running;
-   otherwise the file is written and the next Docker restart picks it up.
+   `"builder":{"gc":{"enabled":true,"defaultKeepStorage":"5GB"}}`. `log-opts`
+   (`max-size=10m` / `max-file=3`) are added only when the current log-driver
+   is `json-file`, `local`, or unset; other drivers are never overridden.
+   Invalid JSON is left untouched. The merged file is validated with
+   `dockerd --validate` when that flag exists. Docker is restarted only when no
+   runner job or containers are running; a failed restart restores the previous
+   `daemon.json`.
 3. **Daily threshold prune** — the existing `runner-daily-cleanup.timer` still
    skips while a job runs. After the conservative prune, if guest `/` is at
-   least 70% it additionally drops unused images older than 48h and extra
-   build cache, then `fstrim` so the host CoW pool can reclaim blocks.
+   least 70% it additionally drops unused images older than 48h (Docker's
+   `until=` filter is image *creation* time, not last-used) and extra build
+   cache, then `sync -f /` and `fstrim` so the host CoW pool can reclaim blocks.
 4. **Host guard in `heal-runners.sh`** — when host `/`, `/var`,
    `/var/lib/incus`, or an Incus pool is at least 85% full, heal automatically
-   runs `cleanup-runner-disks.sh --incus` on RUNNING VMs. Pool growth is still
-   skipped at 95% host usage. Offline rescue of ERROR/STOPPED VMs stays
-   print-only (`rescue-runner-disks.sh --apply` is never launched unattended).
+   runs `cleanup-runner-disks.sh --incus --no-emergency` on RUNNING VMs (busy
+   guests and VMs at 98%+ are skipped so jobs are never killed; the emergency
+   command is printed instead). After that, `sync -f` and `fstrim -v` run on
+   each loop-backed Incus pool mount so `seele-cow.img` can shrink. Pool
+   *growth* still triggers at 90% pool usage and is skipped at 95% host usage.
+   Offline rescue of ERROR/STOPPED VMs stays print-only
+   (`rescue-runner-disks.sh --apply` is never launched unattended).
 5. **Guest `fstrim.timer`** — enabled daily so discarded blocks return to the
    loop-backed btrfs pool (`seele-cow`) without waiting for an on-demand
    cleanup.
 6. **Workspace and Forgejo cache cleanup** — stale GitHub `_work` / Forgejo
-   `~/work` trees keep the existing age rule. `/home/runner/.cache/act` and
-   `actcache` are capped at 7 days / 2 GiB. New and re-registered Forgejo
-   `runner-config.yml` files set `cache.enabled` and `cache.dir` (Forgejo
-   Runner v13 has no native max-size field; the timer enforces the cap).
+   `~/work` trees keep the existing age rule. `~/.cache/act` (act's action
+   clone cache) and `~/.cache/actcache` (the cache *server* default) are capped
+   at 7 days / 2 GiB by evicting whole top-level entries, never files inside a
+   kept git clone, and never `*.db`. New and re-registered Forgejo
+   `runner-config.yml` files set `cache.enabled` and `cache.dir` to
+   `~/.cache/actcache` (Forgejo Runner v13 has no native max-size field; the
+   timer enforces the cap).
 7. **Status** — `runner-fleet-status.sh` adds a Disk limits table
    (`gc` / `job` / `hook` / `idle` / `fstrim` / `daily`) and warns when an
    expected piece is missing.
@@ -697,11 +714,13 @@ job workspaces, unused action and runner-tool versions older than 30 days
 (whole version directories plus their `.complete` markers, never the files
 inside a kept version), runner diagnostic logs older than 7 days, apt cache,
 and journals older than 7 days. If the guest root is still at least 70% full it
-also drops unused images older than 48 hours and extra build cache. It then
-runs `fstrim`. A workspace counts as stale when none of its
+also drops unused images older than 48 hours (Docker `until=` is image
+creation time, not last-used) and extra build cache. It then runs `sync -f /`
+and `fstrim`. A workspace counts as stale when none of its
 files were touched recently, so old checkouts of a repository that is still in
-use are removed as well. Forgejo/act caches under `~/.cache/act` are capped at
-7 days and 2 GiB. Downloaded actions and tool caches are preserved at
+use are removed as well. Forgejo/act caches under `~/.cache/act` and
+`~/.cache/actcache` are capped at 7 days and 2 GiB. Downloaded actions and tool
+caches are preserved at
 the newest version, and Docker volumes are never pruned. The
 whole run is skipped while a GitHub worker or any Docker container is active.
 The timer cleans guests only; host Docker remains untouched unless this is the

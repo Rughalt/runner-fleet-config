@@ -228,8 +228,8 @@ printf 'old' >"$ACT_CACHE/old.bin"
 printf 'new' >"$ACT_CACHE/new.bin"
 age_days 10 "$ACT_CACHE/old.bin"
 clean_sized_cache "$ACT_CACHE" 7 0
-check "age-only act cache drops old files" test ! -f "$ACT_CACHE/old.bin"
-check "age-only act cache keeps recent files" test -f "$ACT_CACHE/new.bin"
+check "age-only act cache drops old top-level entries" test ! -f "$ACT_CACHE/old.bin"
+check "age-only act cache keeps recent top-level entries" test -f "$ACT_CACHE/new.bin"
 
 SIZE_CACHE="$WORK/act-size"
 mkdir -p "$SIZE_CACHE"
@@ -239,9 +239,42 @@ head -c 400 /dev/zero >"$SIZE_CACHE/c.bin"
 age_days 2 "$SIZE_CACHE/a.bin"
 touch "$SIZE_CACHE/b.bin" "$SIZE_CACHE/c.bin"
 clean_sized_cache "$SIZE_CACHE" 30 500
-check "size cap removes oldest files first" test ! -f "$SIZE_CACHE/a.bin"
+check "size cap removes oldest top-level entries first" test ! -f "$SIZE_CACHE/a.bin"
 check "size cap stops once under the limit" \
   bash -c 'used=$(find "$1" -type f -printf "%s\n" | awk "{s+=\$1} END {printf \"%d\", s+0}"); test "$used" -le 500' _ "$SIZE_CACHE"
+
+CLONE="$WORK/act-clone"
+mkdir -p "$CLONE/keepme/.git" "$CLONE/keepme/src"
+printf 'old' >"$CLONE/keepme/src/old.c"
+printf 'new' >"$CLONE/keepme/src/new.c"
+age_days 10 "$CLONE/keepme/src/old.c"
+clean_sized_cache "$CLONE" 7 0
+check "a git clone with a recent file is kept whole" test -f "$CLONE/keepme/src/old.c"
+check "files inside a kept clone are not deleted individually" test -d "$CLONE/keepme/.git"
+
+STALE_CLONE="$WORK/act-stale-clone"
+mkdir -p "$STALE_CLONE/gone/.git" "$STALE_CLONE/gone/src"
+printf 'old' >"$STALE_CLONE/gone/src/old.c"
+age_days 10 "$STALE_CLONE/gone" "$STALE_CLONE/gone/.git" "$STALE_CLONE/gone/src" "$STALE_CLONE/gone/src/old.c"
+clean_sized_cache "$STALE_CLONE" 7 0
+check "an entirely stale top-level clone is evicted as a whole" test ! -d "$STALE_CLONE/gone"
+
+DB_CACHE="$WORK/act-db"
+mkdir -p "$DB_CACHE"
+printf 'db' >"$DB_CACHE/cache.db"
+age_days 10 "$DB_CACHE/cache.db"
+clean_sized_cache "$DB_CACHE" 7 0
+check "top-level *.db files are never deleted" test -f "$DB_CACHE/cache.db"
+
+DIR_SIZE="$WORK/act-dir-size"
+mkdir -p "$DIR_SIZE/olddir" "$DIR_SIZE/newdir"
+head -c 400 /dev/zero >"$DIR_SIZE/olddir/a.bin"
+head -c 400 /dev/zero >"$DIR_SIZE/newdir/b.bin"
+age_days 2 "$DIR_SIZE/olddir" "$DIR_SIZE/olddir/a.bin"
+touch "$DIR_SIZE/newdir/b.bin"
+clean_sized_cache "$DIR_SIZE" 30 500
+check "size cap evicts a whole old directory, not files inside a kept one" \
+  bash -c 'test ! -d "$1/olddir" && test -f "$1/newdir/b.bin"' _ "$DIR_SIZE"
 
 echo
 echo "== generated guest scripts =="
@@ -273,14 +306,24 @@ check "the daily cleanup does not use .last-used" \
   bash -c '! grep -q last-used "$1"' _ "$DAILY"
 check "the daily cleanup fstrims so the host pool can reclaim blocks" \
   grep -q 'fstrim -av' "$DAILY"
+check "the daily cleanup syncs before fstrim" \
+  awk '/sync -f \//{s=NR} /fstrim -av/{f=NR} END{exit !(s && f && s<f)}' "$DAILY"
+check "the guest cleaner syncs before fstrim" \
+  awk '/sync -f \//{s=NR} /fstrim -av/{f=NR} END{exit !(s && f && s<f)}' "$CLEANER"
+check "the daily cleanup notes that image until= is creation time" \
+  grep -q 'creation time' "$DAILY"
 check "the daily cleanup has a 70% image threshold prune" \
   grep -q 'DISK_THRESHOLD_PERCENT' "$DAILY"
 check "the daily cleanup caps the Forgejo/act cache" \
-  grep -q '/home/runner/.cache/act' "$DAILY"
+  grep -q '.cache/act' "$DAILY"
+check "the daily cleanup caps the Forgejo cache server directory" \
+  grep -q '.cache/actcache' "$DAILY"
 check "the daily cleanup never volume-prunes without the opt-in" \
   grep -q 'DAILY_CLEANUP_VOLUMES' "$DAILY"
 check "the guest cleaner caps the Forgejo/act cache" \
-  grep -q 'clean_sized_cache /home/runner/.cache/act' "$CLEANER"
+  grep -q 'clean_sized_cache "${RUNNER_HOME}/.cache/act' "$CLEANER"
+check "sized cache eviction never deletes *.db" \
+  grep -q '*.db' "$SCRIPT_DIR/cleanup-runner-disks.sh"
 check "the golden-image bootstrap installs the generated daily cleanup" \
   grep -q 'write_daily_cleanup_script' "$SCRIPT_DIR/provision-seele-runners.sh"
 check "the golden-image bootstrap does not embed its own cleanup helpers" \
@@ -379,6 +422,12 @@ check_eq "--vm selects the single VM mode" "vm" "$MODE"
 parse_args --local
 check_eq "--local selects the local mode" "local" "$MODE"
 check_eq "a fresh parse clears the previous flags" "0" "$ANALYZE"
+
+parse_args --incus --no-emergency
+check_eq "--no-emergency is parsed" "1" "$NO_EMERGENCY"
+check_eq "--no-emergency can be combined with --incus" "incus" "$MODE"
+parse_args --local
+check_eq "a fresh parse clears --no-emergency" "0" "$NO_EMERGENCY"
 
 if ( parse_args --not-a-flag ) >/dev/null 2>&1; then
   fail "an unknown option is rejected"

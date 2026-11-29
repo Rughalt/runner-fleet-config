@@ -13,11 +13,13 @@ INSTALL_DAILY_CLEANUP="${INSTALL_DAILY_CLEANUP:-1}"
 DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}"
 readonly LOCK_FILE=/run/lock/runner-fleet-docker-limits.lock
 readonly POTATO_STATE=/etc/runner-fleet-config/potato-runner.json
-readonly JOB_CLEANUP_PATH=/usr/local/sbin/runner-job-cleanup
+readonly JOB_CLEANUP_PATH=/usr/local/sbin/runner-job-cleanup.sh
+readonly LEGACY_JOB_CLEANUP_PATH=/usr/local/sbin/runner-job-cleanup
 readonly DAILY_CLEANUP_PATH=/usr/local/sbin/runner-daily-cleanup
 readonly GITHUB_RUNNER_DIR=/opt/actions-runner
 readonly GITHUB_HOOK_KEY=ACTIONS_RUNNER_HOOK_JOB_COMPLETED
-FORGEJO_CACHE_DIR="${FORGEJO_CACHE_DIR:-/home/runner/.cache/act}"
+FORGEJO_CACHE_DIR="${FORGEJO_CACHE_DIR:-/home/runner/.cache/actcache}"
+DAEMON_JSON_PREV=""
 readonly BUILDER_KEEP_STORAGE=2GB
 readonly DAEMON_KEEP_STORAGE=5GB
 readonly LOG_MAX_SIZE=10m
@@ -65,6 +67,9 @@ limits_path() {
 limits_systemctl() {
   if [[ -n "${APPLY_DOCKER_LIMITS_ROOT:-}" ]]; then
     printf 'systemctl %s\n' "$*" >>"$(limits_path /systemctl.log)"
+    if [[ -e "$(limits_path /docker-restart-fail)" && "$*" == "restart docker.service" ]]; then
+      return 1
+    fi
     case "$*" in
       "is-active "*|"is-enabled "*) return 1 ;;
     esac
@@ -83,12 +88,25 @@ limits_docker_busy() {
   docker ps -q 2>/dev/null | grep -q .
 }
 
+limits_runner_user() {
+  local state user
+  state="$(limits_path "$POTATO_STATE")"
+  if [[ -s "$state" ]] && command -v jq >/dev/null 2>&1; then
+    user="$(jq -r '.user // empty' "$state" 2>/dev/null || true)"
+    [[ -n "$user" ]] && { printf '%s\n' "$user"; return 0; }
+  fi
+  printf 'runner\n'
+}
+
 runner_job_is_running() {
+  local user
   if [[ -n "${APPLY_DOCKER_LIMITS_ROOT:-}" ]]; then
-    [[ -e "$(limits_path /job-running)" ]]
+    [[ -e "$(limits_path /job-running)" ]] && return 0
+    limits_docker_busy
     return
   fi
-  pgrep -u runner -f 'Runner.Worker' >/dev/null 2>&1 && return 0
+  user="$(limits_runner_user)"
+  pgrep -u "$user" -f 'Runner.Worker' >/dev/null 2>&1 && return 0
   limits_docker_busy
 }
 
@@ -128,8 +146,14 @@ if [[ "${1:-}" != --if-idle ]]; then
   trap 'exit 0' ERR
 fi
 
+runner_acct=runner
+if [[ -s /etc/runner-fleet-config/potato-runner.json ]] && command -v jq >/dev/null 2>&1; then
+  u="$(jq -r '.user // empty' /etc/runner-fleet-config/potato-runner.json 2>/dev/null || true)"
+  [[ -n "$u" ]] && runner_acct="$u"
+fi
+
 if [[ "${1:-}" == --if-idle ]]; then
-  if pgrep -u runner -f 'Runner.Worker' >/dev/null 2>&1; then
+  if pgrep -u "$runner_acct" -f 'Runner.Worker' >/dev/null 2>&1; then
     exit 0
   fi
   if command -v docker >/dev/null 2>&1 && docker ps -q 2>/dev/null | grep -q .; then
@@ -140,11 +164,23 @@ fi
 command -v docker >/dev/null 2>&1 || exit 0
 docker info >/dev/null 2>&1 || exit 0
 
+run_docker() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 300 docker "$@"
+  else
+    docker "$@"
+  fi
+}
+
 # Stopped containers only. Dangling images only. No volumes.
-docker container prune -f >/dev/null || true
-docker image prune -f >/dev/null || true
-docker builder prune -f --keep-storage 2GB >/dev/null \
-  || docker builder prune -f >/dev/null \
+if [[ "${1:-}" == --if-idle ]]; then
+  run_docker container prune -f --filter 'until=10m' >/dev/null || true
+else
+  run_docker container prune -f >/dev/null || true
+fi
+run_docker image prune -f >/dev/null || true
+run_docker builder prune -f --keep-storage 2GB >/dev/null \
+  || run_docker builder prune -f >/dev/null \
   || true
 exit 0
 EOF
@@ -157,10 +193,12 @@ write_job_cleanup_script() {
 }
 
 install_job_cleanup() {
-  local dest src
+  local dest src legacy
   dest="$(limits_path "$JOB_CLEANUP_PATH")"
+  legacy="$(limits_path "$LEGACY_JOB_CLEANUP_PATH")"
   if [[ "$DRY_RUN" == 1 ]]; then
     note "would install $JOB_CLEANUP_PATH (container prune, dangling images, builder --keep-storage $BUILDER_KEEP_STORAGE; no volumes)"
+    [[ -e "$legacy" ]] && note "would remove legacy $LEGACY_JOB_CLEANUP_PATH"
     return 0
   fi
   install -d -m 0755 "$(dirname -- "$dest")"
@@ -168,22 +206,48 @@ install_job_cleanup() {
   job_cleanup_body >"$src"
   chmod 0755 "$src"
   mv -f "$src" "$dest"
+  if [[ -e "$legacy" ]]; then
+    rm -f -- "$legacy"
+    note "removed legacy $LEGACY_JOB_CLEANUP_PATH"
+  fi
   note "installed $JOB_CLEANUP_PATH"
 }
 
 # ---------------------------------------------------------------------------
 # daemon.json merge. Extra keys are preserved; invalid JSON is left alone.
+# log-opts are only added for json-file/local (or an unset driver). Other
+# log-drivers are never overridden.
 # ---------------------------------------------------------------------------
-desired_daemon_json() {
-  jq -nc --arg keep "$DAEMON_KEEP_STORAGE" --arg size "$LOG_MAX_SIZE" --arg files "$LOG_MAX_FILE" '{
-    builder: {gc: {enabled: true, defaultKeepStorage: $keep}},
-    "log-driver": "json-file",
-    "log-opts": {"max-size": $size, "max-file": $files}
-  }'
+validate_daemon_json_file() {
+  local file="$1" out
+  [[ -n "${APPLY_DOCKER_LIMITS_ROOT:-}" ]] && return 0
+  command -v dockerd >/dev/null 2>&1 || return 0
+  out="$(dockerd --validate --config-file "$file" 2>&1)" || {
+    if grep -qiE 'unknown flag|flag provided but not defined' <<<"$out"; then
+      return 0
+    fi
+    warn "dockerd --validate rejected the merged daemon.json; leaving the existing file."
+    printf '%s\n' "$out" >&2
+    return 1
+  }
+  return 0
+}
+
+restore_daemon_json() {
+  local file
+  file="$(limits_path /etc/docker/daemon.json)"
+  if [[ -n "${DAEMON_JSON_PREV:-}" && -f "$DAEMON_JSON_PREV" ]]; then
+    mv -f "$DAEMON_JSON_PREV" "$file"
+    DAEMON_JSON_PREV=""
+    note "restored previous daemon.json after docker restart failed"
+  elif [[ -z "${DAEMON_JSON_PREV:-}" ]]; then
+    rm -f -- "$file"
+    note "removed new daemon.json after docker restart failed (no previous file)"
+  fi
 }
 
 merge_daemon_json() {
-  local file current merged tmp
+  local file current merged tmp builder_patch log_patch driver
   file="$(limits_path /etc/docker/daemon.json)"
   command -v jq >/dev/null 2>&1 || { warn "jq is required to merge daemon.json; skipping Docker daemon limits."; return 1; }
   if [[ -s "$file" ]] && ! jq -e 'type == "object"' "$file" >/dev/null 2>&1; then
@@ -195,29 +259,65 @@ merge_daemon_json() {
   else
     current='{}'
   fi
-  merged="$(jq -c -s '.[0] * .[1]' <(printf '%s\n' "$current") <(desired_daemon_json))"
+  builder_patch="$(jq -nc --arg keep "$DAEMON_KEEP_STORAGE" \
+    '{builder:{gc:{enabled:true,defaultKeepStorage:$keep}}}')"
+  driver="$(jq -r '.["log-driver"] // empty' <<<"$current")"
+  log_patch='{}'
+  case "$driver" in
+    json-file|'')
+      log_patch="$(jq -nc --arg size "$LOG_MAX_SIZE" --arg files "$LOG_MAX_FILE" \
+        '{"log-driver":"json-file","log-opts":{"max-size":$size,"max-file":$files}}')"
+      ;;
+    local)
+      log_patch="$(jq -nc --arg size "$LOG_MAX_SIZE" --arg files "$LOG_MAX_FILE" \
+        '{"log-opts":{"max-size":$size,"max-file":$files}}')"
+      ;;
+    *)
+      note "leaving existing log-driver=$driver; not adding json-file log-opts"
+      ;;
+  esac
+  merged="$(jq -c -s '.[0] * .[1] * .[2]' \
+    <(printf '%s\n' "$current") \
+    <(printf '%s\n' "$builder_patch") \
+    <(printf '%s\n' "$log_patch"))"
   if [[ "$(jq -c -S . <<<"$current")" == "$(jq -c -S . <<<"$merged")" ]]; then
-    note "daemon.json already has builder GC and json-file log rotation"
+    note "daemon.json already has builder GC and compatible log rotation"
     return 1
   fi
   if [[ "$DRY_RUN" == 1 ]]; then
-    note "would merge builder.gc.defaultKeepStorage=$DAEMON_KEEP_STORAGE and json-file log rotation into /etc/docker/daemon.json"
+    note "would merge builder.gc.defaultKeepStorage=$DAEMON_KEEP_STORAGE into /etc/docker/daemon.json (json-file/local log-opts only)"
     return 0
   fi
-  install -d -m 0755 "$(dirname -- "$file")"
   tmp="$(mktemp)"
   printf '%s\n' "$(jq . <<<"$merged")" >"$tmp"
   chmod 0644 "$tmp"
+  if ! validate_daemon_json_file "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  install -d -m 0755 "$(dirname -- "$file")"
+  DAEMON_JSON_PREV=""
+  if [[ -e "$file" ]]; then
+    DAEMON_JSON_PREV="$(mktemp)"
+    cp -a "$file" "$DAEMON_JSON_PREV"
+  fi
   mv -f "$tmp" "$file"
   note "merged Docker daemon.json builder GC and log rotation"
   return 0
 }
 
+# Potato: merge daemon.json always, but only bounce dockerd when no job is
+# running (Runner.Worker or containers). A live job on potato must not lose
+# its containers. Seele guests reboot after apply, so this is potato-only.
 maybe_restart_docker() {
   local changed="$1"
   [[ "$changed" == 1 ]] || return 0
-  if limits_docker_busy; then
-    warn "daemon.json changed; Docker restart skipped because containers are running. Limits apply on the next Docker restart."
+  if runner_job_is_running; then
+    warn "daemon.json changed; Docker restart skipped because a runner job or containers are running. Limits apply on the next Docker restart."
+    if [[ -n "${DAEMON_JSON_PREV:-}" ]]; then
+      rm -f -- "$DAEMON_JSON_PREV"
+      DAEMON_JSON_PREV=""
+    fi
     return 0
   fi
   if [[ "$DRY_RUN" == 1 ]]; then
@@ -225,9 +325,14 @@ maybe_restart_docker() {
     return 0
   fi
   if limits_systemctl restart docker.service; then
+    if [[ -n "${DAEMON_JSON_PREV:-}" ]]; then
+      rm -f -- "$DAEMON_JSON_PREV"
+      DAEMON_JSON_PREV=""
+    fi
     note "restarted docker.service"
   else
-    warn "Could not restart docker.service; daemon.json will apply on the next Docker restart."
+    warn "docker.service restart failed; restoring the previous daemon.json"
+    restore_daemon_json
   fi
 }
 
@@ -270,7 +375,7 @@ After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/runner-job-cleanup --if-idle
+  ExecStart=/usr/local/sbin/runner-job-cleanup.sh --if-idle
 Nice=10
 IOSchedulingClass=idle
 UNIT
@@ -413,16 +518,28 @@ upsert_env_key() {
 }
 
 merge_github_hook() {
-  local env_file owner
+  local env_file owner current
   github_runner_present || return 0
   env_file="$(limits_path "$GITHUB_RUNNER_DIR/.env")"
+  current=""
+  if [[ -f "$env_file" ]]; then
+    current="$(grep "^${GITHUB_HOOK_KEY}=" "$env_file" | tail -n1 | cut -d= -f2- || true)"
+  fi
+  if [[ -n "$current" && "$current" != "$JOB_CLEANUP_PATH" && "$current" != "$LEGACY_JOB_CLEANUP_PATH" ]]; then
+    warn "$GITHUB_HOOK_KEY is already $current; leaving it unchanged (expected $JOB_CLEANUP_PATH)"
+    return 1
+  fi
   if upsert_env_key "$env_file" "$GITHUB_HOOK_KEY" "$JOB_CLEANUP_PATH"; then
     if [[ "$DRY_RUN" != 1 ]]; then
       if [[ -d "$(limits_path "$GITHUB_RUNNER_DIR")" ]]; then
         owner="$(stat -c '%U:%G' "$(limits_path "$GITHUB_RUNNER_DIR")" 2>/dev/null || true)"
         [[ -z "$owner" ]] || chown "$owner" "$env_file" 2>/dev/null || true
       fi
-      note "set $GITHUB_HOOK_KEY in $GITHUB_RUNNER_DIR/.env"
+      if [[ "$current" == "$LEGACY_JOB_CLEANUP_PATH" ]]; then
+        note "migrated $GITHUB_HOOK_KEY to $JOB_CLEANUP_PATH"
+      else
+        note "set $GITHUB_HOOK_KEY in $GITHUB_RUNNER_DIR/.env"
+      fi
     fi
     return 0
   fi
@@ -458,8 +575,16 @@ forgejo_config_paths() {
   done
 }
 
+forgejo_cache_dir_is_ours() {
+  local dir_now="$1"
+  [[ -z "$dir_now" || "$dir_now" == "$FORGEJO_CACHE_DIR" ]] && return 0
+  [[ "$dir_now" == /home/runner/.cache/act ]] && return 0
+  [[ "$dir_now" == */.cache/act ]] && return 0
+  return 1
+}
+
 merge_forgejo_cache_config() {
-  local rel file current merged tmp changed=1
+  local rel file current merged tmp changed=1 dir_now
   command -v jq >/dev/null 2>&1 || return 1
   changed=1
   while IFS= read -r rel; do
@@ -470,6 +595,11 @@ merge_forgejo_cache_config() {
       continue
     fi
     current="$(cat "$file")"
+    dir_now="$(jq -r '.cache.dir // empty' <<<"$current")"
+    if ! forgejo_cache_dir_is_ours "$dir_now"; then
+      warn "Forgejo cache.dir is $dir_now in $rel; leaving it unchanged (expected $FORGEJO_CACHE_DIR)"
+      continue
+    fi
     merged="$(jq -c --arg dir "$FORGEJO_CACHE_DIR" '.cache.enabled = true | .cache.dir = $dir' <<<"$current")"
     if [[ "$(jq -c -S . <<<"$current")" == "$(jq -c -S . <<<"$merged")" ]]; then
       note "Forgejo $rel already has cache.dir=$FORGEJO_CACHE_DIR"
@@ -511,8 +641,9 @@ maybe_restart_forgejo() {
 }
 
 ensure_forgejo_cache_dir() {
-  local dir
+  local dir user
   dir="$(limits_path "$FORGEJO_CACHE_DIR")"
+  user="$(limits_runner_user)"
   if [[ "$DRY_RUN" == 1 ]]; then
     note "would ensure $FORGEJO_CACHE_DIR exists"
     return 0
@@ -521,8 +652,8 @@ ensure_forgejo_cache_dir() {
     install -d -m 0755 "$dir"
     return 0
   fi
-  if id runner >/dev/null 2>&1; then
-    install -d -o runner -g runner -m 0755 "$dir"
+  if id "$user" >/dev/null 2>&1; then
+    install -d -o "$user" -g "$(id -gn "$user")" -m 0755 "$dir"
   else
     install -d -m 0755 "$dir"
   fi
@@ -533,13 +664,14 @@ ensure_forgejo_cache_dir() {
 # ---------------------------------------------------------------------------
 apply_docker_limits_on_host() {
   local daemon_changed=1 hook_changed=1 cache_changed=1 provider="" user home
+  DAEMON_JSON_PREV=""
   provider="$(potato_provider || true)"
   if [[ -z "${APPLY_DOCKER_LIMITS_ROOT:-}" && -s "$(limits_path "$POTATO_STATE")" ]] \
      && command -v jq >/dev/null 2>&1; then
     user="$(jq -r '.user // empty' "$(limits_path "$POTATO_STATE")" 2>/dev/null || true)"
     if [[ -n "$user" ]]; then
       home="$(getent passwd "$user" | cut -d: -f6 || true)"
-      [[ -n "$home" ]] && FORGEJO_CACHE_DIR="${home}/.cache/act"
+      [[ -n "$home" ]] && FORGEJO_CACHE_DIR="${home}/.cache/actcache"
     fi
   fi
 
@@ -583,6 +715,7 @@ write_guest_apply_script() {
     # The guest has no APPLY_DOCKER_LIMITS_ROOT and no SCRIPT_DIR.
     printf 'APPLY_DOCKER_LIMITS_ROOT=""\n'
     printf 'JOB_CLEANUP_PATH=%q\n' "$JOB_CLEANUP_PATH"
+    printf 'LEGACY_JOB_CLEANUP_PATH=%q\n' "$LEGACY_JOB_CLEANUP_PATH"
     printf 'DAILY_CLEANUP_PATH=%q\n' "$DAILY_CLEANUP_PATH"
     printf 'GITHUB_RUNNER_DIR=%q\n' "$GITHUB_RUNNER_DIR"
     printf 'GITHUB_HOOK_KEY=%q\n' "$GITHUB_HOOK_KEY"
@@ -592,15 +725,17 @@ write_guest_apply_script() {
     printf 'LOG_MAX_SIZE=%q\n' "$LOG_MAX_SIZE"
     printf 'LOG_MAX_FILE=%q\n' "$LOG_MAX_FILE"
     printf 'POTATO_STATE=%q\n' "$POTATO_STATE"
+    printf 'DAEMON_JSON_PREV=""\n'
     declare -f log warn note die \
-      limits_path limits_systemctl limits_docker_busy runner_job_is_running \
-      github_runner_present forgejo_runner_present potato_provider \
-      job_cleanup_body install_job_cleanup desired_daemon_json merge_daemon_json \
+      limits_path limits_systemctl limits_docker_busy limits_runner_user \
+      runner_job_is_running github_runner_present forgejo_runner_present \
+      potato_provider job_cleanup_body install_job_cleanup \
+      validate_daemon_json_file restore_daemon_json merge_daemon_json \
       maybe_restart_docker install_fstrim_timer write_unit_file \
       install_idle_cleanup_units enable_idle_cleanup_timer install_daily_cleanup \
       upsert_env_key merge_github_hook maybe_restart_github_runner \
-      forgejo_config_paths merge_forgejo_cache_config maybe_restart_forgejo \
-      ensure_forgejo_cache_dir apply_docker_limits_on_host
+      forgejo_config_paths forgejo_cache_dir_is_ours merge_forgejo_cache_config \
+      maybe_restart_forgejo ensure_forgejo_cache_dir apply_docker_limits_on_host
     printf 'apply_docker_limits_on_host\n'
   } >"$dest"
   chmod 0700 "$dest"
