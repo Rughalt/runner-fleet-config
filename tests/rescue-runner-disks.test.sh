@@ -1,0 +1,844 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Unit tests for offline rescue and host free-space prevention.
+# Never touches Incus, qemu-nbd, or a real runner except an optional
+# throwaway ext4 loop image created in $WORK.
+#
+#   ./tests/rescue-runner-disks.test.sh
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# The real ext4 loop e2e needs root for losetup/mount. Re-exec under sudo
+# when passwordless sudo is available so a normal `./tests/*.test.sh` run
+# covers attach/detach, not only the stubbed path.
+if [[ $EUID -ne 0 ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  exec sudo -n -- "$0" "$@"
+fi
+
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+PASSED=0
+FAILED=0
+
+pass() { printf '  ok   %s\n' "$1"; PASSED=$(( PASSED + 1 )); }
+fail() { printf '  FAIL %s\n' "$1"; FAILED=$(( FAILED + 1 )); }
+
+check() {
+  local description="$1"
+  shift
+  if "$@"; then
+    pass "$description"
+  else
+    fail "$description"
+  fi
+}
+
+check_not() {
+  local description="$1"
+  shift
+  if "$@"; then
+    fail "$description"
+  else
+    pass "$description"
+  fi
+}
+
+check_eq() {
+  local description="$1" expected="$2" actual="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    pass "$description"
+  else
+    fail "$description (expected '$expected', got '$actual')"
+  fi
+}
+
+WORK="$(mktemp -d)"
+trap 'detach_disk 2>/dev/null || true; rm -rf -- "$WORK"' EXIT
+
+RESCUE_MOUNT_ROOT="$WORK/rescue-mnt"
+mkdir -p "$RESCUE_MOUNT_ROOT"
+
+# Tests use a directory tree, not a kernel mount.
+guest_root_is_mounted() { [[ -n "$1" && -d "$1" ]]; }
+
+make_guest() {
+  local root="$1"
+  mkdir -p \
+    "$root/opt/actions-runner/_work/job/checkout" \
+    "$root/opt/actions-runner/_work/_temp/old" \
+    "$root/opt/actions-runner/_work/_actions/actions/checkout/v4" \
+    "$root/opt/actions-runner/_work/_tool/node/20.0.0" \
+    "$root/opt/actions-runner/_diag" \
+    "$root/opt/hostedtoolcache/node/18.20.0/x64/bin" \
+    "$root/opt/hostedtoolcache/node/20.11.1/x64/bin" \
+    "$root/var/cache/apt/archives" \
+    "$root/var/log/journal/machine" \
+    "$root/var/lib/docker/volumes/keepme/_data" \
+    "$root/var/lib/docker/overlay2/layer" \
+    "$root/etc" \
+    "$root/home/runner/work/forgejo-job"
+  printf 'ubuntu\n' >"$root/etc/os-release"
+  printf 'secret-runner\n' >"$root/opt/actions-runner/.runner"
+  printf 'secret-creds\n' >"$root/opt/actions-runner/.credentials"
+  printf 'secret-rsa\n' >"$root/opt/actions-runner/.credentials_rsaparams"
+  printf 'actions.runner.org.vm.service\n' >"$root/opt/actions-runner/.service"
+  echo job >"$root/opt/actions-runner/_work/job/checkout/file"
+  echo tmp >"$root/opt/actions-runner/_work/_temp/old/x"
+  echo act >"$root/opt/actions-runner/_work/_actions/actions/checkout/v4/action.yml"
+  echo tool >"$root/opt/actions-runner/_work/_tool/node/20.0.0/bin"
+  echo log >"$root/opt/actions-runner/_diag/worker.log"
+  echo fj >"$root/home/runner/work/forgejo-job/file"
+  echo oldnode >"$root/opt/hostedtoolcache/node/18.20.0/x64/bin/node"
+  echo newnode >"$root/opt/hostedtoolcache/node/20.11.1/x64/bin/node"
+  touch "$root/opt/hostedtoolcache/node/18.20.0/x64.complete" \
+    "$root/opt/hostedtoolcache/node/20.11.1/x64.complete"
+  echo deb >"$root/var/cache/apt/archives/pkg.deb"
+  echo keep >"$root/var/cache/apt/archives/lock"
+  echo journal >"$root/var/log/journal/machine/system.journal"
+  echo vol >"$root/var/lib/docker/volumes/keepme/_data/data"
+  echo layer >"$root/var/lib/docker/overlay2/layer/diff"
+}
+
+echo "== allowlist and protected paths =="
+
+check "runner _work is allowlisted" is_allowlisted_relpath /opt/actions-runner/_work
+check "_diag is allowlisted" is_allowlisted_relpath /opt/actions-runner/_diag
+check "forgejo work is allowlisted" is_allowlisted_relpath /home/runner/work
+check "hostedtoolcache is allowlisted" is_allowlisted_relpath /opt/hostedtoolcache
+check "apt archives are allowlisted" is_allowlisted_relpath /var/cache/apt/archives
+check "journals are allowlisted" is_allowlisted_relpath /var/log/journal
+check_not "/etc is not allowlisted" is_allowlisted_relpath /etc
+check_not "the runner install dir is not allowlisted" is_allowlisted_relpath /opt/actions-runner
+check_not "docker volumes are not allowlisted" is_allowlisted_relpath /var/lib/docker/volumes
+check "runner credentials are protected" is_protected_guest_path /mnt/opt/actions-runner/.credentials
+check "runner registration is protected" is_protected_guest_path /mnt/opt/actions-runner/.runner
+check "docker volumes are protected" is_protected_guest_path /mnt/var/lib/docker/volumes/keepme/_data
+check_not "a workspace path is not protected" is_protected_guest_path /mnt/opt/actions-runner/_work/job
+
+echo
+echo "== deletion guards =="
+
+if ( guest_abs "" /opt/actions-runner/_work ) >/dev/null 2>&1; then
+  fail "guest_abs refuses an empty root"
+else
+  pass "guest_abs refuses an empty root"
+fi
+
+MOUNTPOINT=""
+if ( assert_guest_mounted ) >/dev/null 2>&1; then
+  fail "assert_guest_mounted refuses an empty MOUNTPOINT"
+else
+  pass "assert_guest_mounted refuses an empty MOUNTPOINT"
+fi
+
+MOUNTPOINT=/opt/actions-runner
+if ( assert_guest_mounted ) >/dev/null 2>&1; then
+  fail "assert_guest_mounted refuses a host path"
+else
+  pass "assert_guest_mounted refuses a host path"
+fi
+
+MOUNTPOINT=/tmp
+if ( assert_guest_mounted ) >/dev/null 2>&1; then
+  fail "assert_guest_mounted refuses a path outside RESCUE_MOUNT_ROOT"
+else
+  pass "assert_guest_mounted refuses a path outside RESCUE_MOUNT_ROOT"
+fi
+
+check_eq "mountpoint is deterministic per VM" \
+  "$RESCUE_MOUNT_ROOT/selee-trotter-01" "$(rescue_mountpoint_for selee-trotter-01)"
+check_not "rescue does not use \$\$ in the mount path" \
+  grep -q '\$\$' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+check_not "attach_disk_image is not captured with \$( )" \
+  grep -E '\$\([[:space:]]*attach_disk_image' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "mount_guest_root is not captured with \$( )" \
+  grep -E '\$\([[:space:]]*mount_guest_root' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "find_vm_disk is not assigned from a subshell in rescue_vm" \
+  grep -E 'disk="\$\(find_vm_disk' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "rescue_vm calls attach_disk_image as a statement" \
+  grep -qE '^[[:space:]]*attach_disk_image ' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "rescue_vm calls mount_guest_root as a statement" \
+  grep -qE '^[[:space:]]*mount_guest_root$' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+echo
+echo "== dry-run writes nothing =="
+
+GUEST="$RESCUE_MOUNT_ROOT/dry-guest"
+make_guest "$GUEST"
+MOUNTPOINT="$GUEST"
+APPLY=0
+DRY_OUT="$(rescue_guest_root "$GUEST" dry-vm 2>&1)"
+check "dry-run mentions _work" grep -q '_work' <<<"$DRY_OUT"
+check "dry-run leaves the workspace" test -f "$GUEST/opt/actions-runner/_work/job/checkout/file"
+check "dry-run leaves credentials" test -f "$GUEST/opt/actions-runner/.credentials"
+check "dry-run leaves the apt deb" test -f "$GUEST/var/cache/apt/archives/pkg.deb"
+check "dry-run leaves docker volumes" test -f "$GUEST/var/lib/docker/volumes/keepme/_data/data"
+check "dry-run reports skipped Docker internals" grep -q 'Skipping Docker internals' <<<"$DRY_OUT"
+
+echo
+echo "== apply deletes only the allowlist =="
+
+GUEST="$RESCUE_MOUNT_ROOT/apply-guest"
+make_guest "$GUEST"
+MOUNTPOINT="$GUEST"
+touch -d '60 days ago' \
+  "$GUEST/opt/hostedtoolcache/node/18.20.0" \
+  "$GUEST/opt/hostedtoolcache/node/18.20.0/x64.complete" \
+  "$GUEST/opt/hostedtoolcache/node/18.20.0/x64/bin/node"
+touch -d '9 days ago' "$GUEST/var/log/journal/machine/system.journal"
+
+APPLY=1
+APPLY_OUT="$(rescue_guest_root "$GUEST" apply-vm 2>&1)"
+check "apply removes the GitHub workspace" test ! -e "$GUEST/opt/actions-runner/_work/job"
+check "apply removes _temp" test ! -e "$GUEST/opt/actions-runner/_work/_temp"
+check "apply removes _actions" test ! -e "$GUEST/opt/actions-runner/_work/_actions"
+check "apply removes _tool" test ! -e "$GUEST/opt/actions-runner/_work/_tool"
+check "apply removes _diag logs" test ! -e "$GUEST/opt/actions-runner/_diag/worker.log"
+check "apply removes the Forgejo workspace" test ! -e "$GUEST/home/runner/work/forgejo-job"
+check "apply deletes apt debs" test ! -e "$GUEST/var/cache/apt/archives/pkg.deb"
+check "apply leaves non-deb apt files" test -f "$GUEST/var/cache/apt/archives/lock"
+check "apply deletes old journals" test ! -e "$GUEST/var/log/journal/machine/system.journal"
+check "apply preserves .runner" test -f "$GUEST/opt/actions-runner/.runner"
+check "apply preserves .credentials" test -f "$GUEST/opt/actions-runner/.credentials"
+check "apply preserves .credentials_rsaparams" test -f "$GUEST/opt/actions-runner/.credentials_rsaparams"
+check "apply preserves .service" test -f "$GUEST/opt/actions-runner/.service"
+check "apply preserves docker volumes" test -f "$GUEST/var/lib/docker/volumes/keepme/_data/data"
+check "apply preserves docker overlay" test -f "$GUEST/var/lib/docker/overlay2/layer/diff"
+check "apply preserves /etc/os-release" test -f "$GUEST/etc/os-release"
+check "apply prunes the stale hostedtoolcache version" test ! -d "$GUEST/opt/hostedtoolcache/node/18.20.0"
+check "apply keeps the newest hostedtoolcache version" \
+  test -f "$GUEST/opt/hostedtoolcache/node/20.11.1/x64/bin/node"
+check "apply reports that Docker was skipped" grep -q 'Skipping Docker internals' <<<"$APPLY_OUT"
+check "credentials files still contain their original data" \
+  grep -qx 'secret-creds' "$GUEST/opt/actions-runner/.credentials"
+
+echo
+echo "== allowlist enforcement =="
+
+if ( wipe_allowlisted_dir "$GUEST" /etc ) >/dev/null 2>&1; then
+  fail "wiping /etc is rejected"
+else
+  pass "wiping /etc is rejected"
+fi
+check "/etc/os-release survived the rejected wipe" test -f "$GUEST/etc/os-release"
+
+PROTECTED_OUT="$(plan_or_rm_tree_contents "$GUEST/opt/actions-runner/.credentials" 2>&1 || true)"
+check "plan_or_rm refuses credentials" grep -q 'protected path' <<<"$PROTECTED_OUT"
+check "credentials still exist after the refused wipe" test -f "$GUEST/opt/actions-runner/.credentials"
+
+echo
+echo "== symlink escape =="
+
+SYM="$RESCUE_MOUNT_ROOT/symlink-guest"
+mkdir -p "$SYM/opt/actions-runner" "$WORK/host-escape"
+echo SECRET >"$WORK/host-escape/file"
+ln -s "$WORK/host-escape" "$SYM/opt/actions-runner/_work"
+MOUNTPOINT="$SYM"
+APPLY=1
+check_not "a symlinked _work is not a safe guest path" \
+  path_is_safe_under_mount "$SYM" "$SYM/opt/actions-runner/_work"
+SYM_OUT="$(wipe_allowlisted_dir "$SYM" /opt/actions-runner/_work 2>&1)"
+check "wipe warns when skipping a symlinked allowlisted path" \
+  grep -q 'Skipping /opt/actions-runner/_work' <<<"$SYM_OUT"
+check "the symlink escape target was not deleted" test -f "$WORK/host-escape/file"
+check "find -P is used for guest walks" grep -qE 'find -P' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "guest mounts request nosymfollow" grep -q 'nosymfollow' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+echo
+echo "== owned-only guard =="
+
+INCUS_LOG="$WORK/incus.log"
+incus() {
+  printf '%s\n' "$*" >>"$INCUS_LOG"
+  case "$*" in
+    "info selee-trotter-01"|"info lux-poro-01"|"info loop-vm"|"info stub-vm") return 0 ;;
+    "info foreign-vm") return 0 ;;
+    "info missing-vm") return 1 ;;
+    "config get selee-trotter-01 user.seele.role") printf 'github-runner-v1\n' ;;
+    "config get lux-poro-01 user.seele.role") printf 'forgejo-runner-v1\n' ;;
+    "config get loop-vm user.seele.role"|"config get stub-vm user.seele.role") printf 'github-runner-v1\n' ;;
+    "config get foreign-vm user.seele.role") printf '\n' ;;
+    "stop error-vm --force") return 1 ;;
+    "config device get loop-vm root pool"|"config device get stub-vm root pool") printf 'seele-cow\n' ;;
+    "list loop-vm --format csv -c s"|"list stub-vm --format csv -c s") printf 'STOPPED\n' ;;
+    *) return 0 ;;
+  esac
+}
+
+check "an owned GitHub runner is accepted" assert_owned_runner_vm selee-trotter-01
+check "an owned Forgejo runner is accepted" assert_owned_runner_vm lux-poro-01
+if ( assert_owned_runner_vm foreign-vm ) >/dev/null 2>&1; then
+  fail "an unmarked VM is refused"
+else
+  pass "an unmarked VM is refused"
+fi
+if ( assert_owned_runner_vm missing-vm ) >/dev/null 2>&1; then
+  fail "a missing VM is refused"
+else
+  pass "a missing VM is refused"
+fi
+
+echo
+echo "== never act on RUNNING VMs =="
+
+vm_state() {
+  case "$1" in
+    busy-vm|idle-vm) printf 'RUNNING\n' ;;
+    error-vm) printf 'ERROR\n' ;;
+    still-error) printf 'ERROR\n' ;;
+    *) printf 'STOPPED\n' ;;
+  esac
+}
+
+BUSY_OUT="$(prepare_vm_for_attach busy-vm 2>&1)" && BUSY_RC=0 || BUSY_RC=$?
+check_eq "a running VM is skipped" "2" "$BUSY_RC"
+check "the skip points at cleanup-runner-disks.sh" grep -q 'cleanup-runner-disks.sh' <<<"$BUSY_OUT"
+
+IDLE_OUT="$(prepare_vm_for_attach idle-vm 2>&1)" && IDLE_RC=0 || IDLE_RC=$?
+check_eq "an idle running VM is also skipped" "2" "$IDLE_RC"
+check "an idle running VM also points at cleanup-runner-disks.sh" \
+  grep -q 'cleanup-runner-disks.sh' <<<"$IDLE_OUT"
+check_not "rescue does not stop idle running VMs" \
+  grep -q 'idle running' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+APPLY=0
+ERROR_OUT="$(prepare_vm_for_attach error-vm 2>&1)" && ERROR_RC=0 || ERROR_RC=$?
+check_eq "dry-run does not force-stop an ERROR VM" "2" "$ERROR_RC"
+check "dry-run would force-stop an ERROR VM" grep -q 'would force-stop ERROR VM' <<<"$ERROR_OUT"
+
+APPLY=1
+if ( prepare_vm_for_attach error-vm ) >/dev/null 2>&1; then
+  fail "a failed incus stop --force is not swallowed"
+else
+  pass "a failed incus stop --force is not swallowed"
+fi
+
+if ( require_stopped_for_attach still-error ) >/dev/null 2>&1; then
+  fail "attach requires exactly STOPPED"
+else
+  pass "attach requires exactly STOPPED"
+fi
+
+echo
+echo "== detach trap on failure =="
+
+TRACE="$WORK/detach.trace"
+: >"$TRACE"
+STUB="$WORK/bin"
+mkdir -p "$STUB" "$WORK/mnt"
+cat >"$STUB/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat >"$STUB/umount" <<EOF
+#!/usr/bin/env bash
+printf 'umount %s\n' "\$*" >>"$TRACE"
+exit 0
+EOF
+cat >"$STUB/qemu-nbd" <<EOF
+#!/usr/bin/env bash
+printf 'qemu-nbd %s\n' "\$*" >>"$TRACE"
+exit 0
+EOF
+cat >"$STUB/kpartx" <<EOF
+#!/usr/bin/env bash
+printf 'kpartx %s\n' "\$*" >>"$TRACE"
+exit 0
+EOF
+cat >"$STUB/losetup" <<EOF
+#!/usr/bin/env bash
+printf 'losetup %s\n' "\$*" >>"$TRACE"
+exit 0
+EOF
+cat >"$STUB/lvchange" <<EOF
+#!/usr/bin/env bash
+printf 'lvchange %s\n' "\$*" >>"$TRACE"
+exit 0
+EOF
+chmod +x "$STUB"/mountpoint "$STUB"/umount "$STUB"/qemu-nbd "$STUB"/kpartx "$STUB"/losetup "$STUB"/lvchange
+
+set +e
+PATH="$STUB:$PATH" bash -c '
+  set -Eeuo pipefail
+  # shellcheck source=/dev/null
+  source "'"$SCRIPT_DIR"'/rescue-runner-disks.sh"
+  MOUNTPOINT="'"$WORK"'/mnt"
+  ATTACHED_NBD=/dev/nbd0
+  ATTACHED_LOOP=/dev/loop7
+  ATTACHED_KPARTX=/dev/mapper/demo
+  ATTACHED_LVM=seele-vg/virtual-machines_demo.block
+  trap detach_disk EXIT
+  false
+'
+set -e
+check "trap unmounts the guest root" grep -q 'umount' "$TRACE"
+check "trap disconnects qemu-nbd" grep -q 'qemu-nbd --disconnect /dev/nbd0' "$TRACE"
+check "trap detaches the loop device" grep -q 'losetup -d /dev/loop7' "$TRACE"
+check "trap removes kpartx maps" grep -q 'kpartx -d /dev/mapper/demo' "$TRACE"
+check "trap deactivates the LVM volume" grep -q 'lvchange -an seele-vg/virtual-machines_demo.block' "$TRACE"
+
+echo
+echo "== disk location =="
+
+POOL_ROOT="$WORK/incus-pools"
+VM_DIR="$POOL_ROOT/seele-cow/virtual-machines/selee-trotter-01"
+mkdir -p "$VM_DIR"
+printf 'QFI\xfbnot-a-real-qcow\n' >"$VM_DIR/qemu.qcow2"
+export INCUS_STORAGE_ROOT="$POOL_ROOT"
+check_eq "find_vm_disk locates the qcow2" "$VM_DIR/qemu.qcow2" "$(find_vm_disk selee-trotter-01 seele-cow)"
+# The previous $() was a subshell; call it as a statement so globals persist.
+# shellcheck disable=SC2218
+find_vm_disk selee-trotter-01 seele-cow >/dev/null
+check_eq "find_vm_disk stores the path in VM_DISK_IMAGE" "$VM_DIR/qemu.qcow2" "$VM_DISK_IMAGE"
+check_eq "find_vm_disk stores the pool in ATTACHED_POOL" "seele-cow" "$ATTACHED_POOL"
+check "is_qcow2_image detects the QCOW magic" is_qcow2_image "$VM_DIR/qemu.qcow2"
+printf 'not-qcow\n' >"$VM_DIR/root.img"
+check_not "a raw file is not qcow2" is_qcow2_image "$VM_DIR/root.img"
+check "qcow2 probe does not use head -c" bash -c '! grep -q "head -c" "$1"' _ "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "LVM volumes use virtual-machines_<vm>.block" \
+  grep -q 'virtual-machines_${vm}.block' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "non-default projects prefix the LVM volume" \
+  grep -q 'virtual-machines_${project}_${vm}.block' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "LVM VG comes from lvm.vg_name" grep -q 'lvm.vg_name' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "ZFS volumes use zfs.pool_name" grep -q 'zfs.pool_name' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "apply qcow2 attach enables discard unmap" grep -q 'discard=unmap' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "dry-run losetup is read-only" grep -q 'losetup -f --show -r -P' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "dry-run qemu-nbd is read-only" grep -q 'qemu-nbd --connect=.*--read-only' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "apply does not remount rw onto a noload probe" \
+  grep -qE 'mount -o remount' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "all-VM mode does not background the per-VM subshell" \
+  grep -q 'wait "$!"' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "all-VM mode captures rc from a foreground subshell" \
+  grep -q 'rc=$?' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "apply losetup does not pass --discard" \
+  grep -qE 'losetup .*--discard' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "rescue_vm syncs the guest before fstrim" \
+  awk '/sync -f "\$MOUNTPOINT"/{s=NR} /fstrim -v "\$MOUNTPOINT"/{f=NR} END{exit !(s && f && s<f)}' \
+    "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "mount_guest_rw does not lazy-umount the RO probe" \
+  awk '/^mount_guest_rw\(\)/,/^}/ { if ($0 ~ /umount -l/) found=1 } END { exit !found }' \
+    "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "seele lock is held for the attach window" \
+  grep -q '/run/lock/seele-runners.lock' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+echo
+echo "== host free space =="
+
+FREE_BYTES="$(host_mount_free_bytes /)"
+check "host_mount_free_bytes returns a number" bash -c '[[ "$1" =~ ^[0-9]+$ ]]' _ "$FREE_BYTES"
+PCT="$(host_mount_percent /)"
+check "host_mount_percent returns a number" bash -c '[[ "$1" =~ ^[0-9]+$ ]]' _ "$PCT"
+check_eq "host_mount_percent on a missing path is empty" "" "$(host_mount_percent /no/such/mount)"
+check_not "dead host_reserve_remaining helper is gone" \
+  grep -q 'host_reserve_remaining' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check_not "dead pool_size_fits_host_reserve helper is gone" \
+  grep -q 'pool_size_fits_host_reserve' "$SCRIPT_DIR/rescue-runner-disks.sh"
+if ( print_host_df Before >/dev/null ); then
+  pass "print_host_df does not abort when optional paths are missing"
+else
+  fail "print_host_df does not abort when optional paths are missing"
+fi
+check_eq "ext4 ro uses noload" "ro,nosuid,nodev,noatime,noload" "$(ro_mount_opts ext4)"
+check_eq "xfs ro uses norecovery" "ro,nosuid,nodev,noatime,norecovery" "$(ro_mount_opts xfs)"
+check_eq "btrfs ro uses rescue=nologreplay" "ro,nosuid,nodev,noatime,rescue=nologreplay" "$(ro_mount_opts btrfs)"
+
+echo
+echo "== command line =="
+
+parse_args --apply --start --vm selee-trotter-01
+check_eq "--apply is parsed" "1" "$APPLY"
+check_eq "--start is parsed" "1" "$START_AFTER"
+check_eq "--vm is parsed" "selee-trotter-01" "$TARGET_VM"
+check_eq "--vm selects single-VM mode" "vm" "$MODE"
+
+parse_args --dry-run
+check_eq "--dry-run clears apply" "0" "$APPLY"
+check_eq "a fresh parse clears --start" "0" "$START_AFTER"
+check_eq "a fresh parse clears --vm" "" "$TARGET_VM"
+
+if ( parse_args --not-a-flag ) >/dev/null 2>&1; then
+  fail "an unknown option is rejected"
+else
+  pass "an unknown option is rejected"
+fi
+
+echo
+echo "== all-VM failures are not swallowed =="
+
+_real_rescue_vm="$(declare -f rescue_vm)"
+_real_discover="$(declare -f discover_owned_runner_vms)"
+discover_owned_runner_vms() { printf 'ok-vm\nfail-vm\n'; }
+rescue_vm() {
+  case "$1" in
+    ok-vm) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+ALL_OUT="$(rescue_all_owned 2>&1)" && ALL_RC=0 || ALL_RC=$?
+check_eq "all-VM mode exits non-zero when any VM fails" "1" "$ALL_RC"
+check "all-VM mode reports the failed VM" grep -q "Rescue of 'fail-vm' failed" <<<"$ALL_OUT"
+eval "$_real_rescue_vm"
+eval "$_real_discover"
+
+echo
+echo "== stubbed end-to-end rescue_vm =="
+
+HOST_BAIT="$WORK/host-bait"
+mkdir -p \
+  "$HOST_BAIT/opt/actions-runner/_work" \
+  "$HOST_BAIT/home/runner/work" \
+  "$HOST_BAIT/var/cache/apt/archives" \
+  "$HOST_BAIT/var/log/journal"
+echo HOSTKEEP >"$HOST_BAIT/opt/actions-runner/_work/file"
+echo HOSTKEEP >"$HOST_BAIT/home/runner/work/file"
+echo HOSTKEEP >"$HOST_BAIT/var/cache/apt/archives/pkg.deb"
+echo HOSTKEEP >"$HOST_BAIT/var/log/journal/system.journal"
+
+STUB_IMG="$WORK/stub-vm.img"
+: >"$STUB_IMG"
+E2E_DETACH="$WORK/e2e-detach.log"
+: >"$E2E_DETACH"
+
+_real_assert_owned="$(declare -f assert_owned_runner_vm)"
+_real_vm_state="$(declare -f vm_state)"
+_real_disk_is_held="$(declare -f disk_is_held)"
+_real_reclaim_stale="$(declare -f reclaim_stale_loop)"
+_real_cleanup_stale="$(declare -f cleanup_stale_rescue_mount)"
+_real_print_host_df="$(declare -f print_host_df)"
+_real_print_pool="$(declare -f print_pool_backing_usage)"
+_real_trim_pool="$(declare -f trim_pool_and_report)"
+_real_find_vm_disk="$(declare -f find_vm_disk)"
+_real_attach="$(declare -f attach_disk_image)"
+_real_mount_guest="$(declare -f mount_guest_root)"
+_real_detach_disk="$(declare -f detach_disk)"
+
+assert_owned_runner_vm() { return 0; }
+vm_state() { printf 'STOPPED\n'; }
+disk_is_held() { return 1; }
+reclaim_stale_loop() { return 0; }
+cleanup_stale_rescue_mount() { return 0; }
+print_host_df() { printf 'host-df %s\n' "$1"; }
+print_pool_backing_usage() { return 0; }
+trim_pool_and_report() { return 0; }
+fstrim() { printf 'fstrim %s\n' "$*"; return 0; }
+find_vm_disk() {
+  VM_DISK_IMAGE="$STUB_IMG"
+  ATTACHED_POOL="seele-cow"
+  printf '%s\n' "$STUB_IMG"
+}
+attach_disk_image() {
+  ATTACHED_LOOP=/dev/loop99
+  ATTACHED_PARENT=/dev/loop99
+  ATTACHED_NBD=""
+  ATTACHED_KPARTX=""
+}
+mount_guest_root() {
+  MOUNTPOINT="$(rescue_mountpoint_for "$CURRENT_VM")"
+  mkdir -p "$MOUNTPOINT"
+  make_guest "$MOUNTPOINT"
+  ATTACHED_PARTITION=/dev/loop99p1
+}
+# Wrap the real detach so we can assert it ran without touching host devices.
+detach_disk() {
+  printf 'loop=%s nbd=%s kpartx=%s lvm=%s mp=%s parent=%s part=%s\n' \
+    "${ATTACHED_LOOP:-}" "${ATTACHED_NBD:-}" "${ATTACHED_KPARTX:-}" "${ATTACHED_LVM:-}" \
+    "${MOUNTPOINT:-}" "${ATTACHED_PARENT:-}" "${ATTACHED_PARTITION:-}" \
+    >>"$E2E_DETACH"
+  ATTACHED_LOOP=""
+  ATTACHED_NBD=""
+  ATTACHED_KPARTX=""
+  ATTACHED_LVM=""
+  ATTACHED_PARENT=""
+  ATTACHED_PARTITION=""
+  MOUNTPOINT=""
+}
+
+APPLY=1
+START_AFTER=0
+CURRENT_VM=""
+rescue_vm stub-vm >/dev/null
+
+GUEST_MP="$(rescue_mountpoint_for stub-vm)"
+check "stubbed e2e removed guest _work" test ! -e "$GUEST_MP/opt/actions-runner/_work/job"
+check "stubbed e2e left guest credentials" test -f "$GUEST_MP/opt/actions-runner/.credentials"
+check "stubbed e2e left docker volumes" test -f "$GUEST_MP/var/lib/docker/volumes/keepme/_data/data"
+check "stubbed e2e did not touch host _work bait" grep -qx HOSTKEEP "$HOST_BAIT/opt/actions-runner/_work/file"
+check "stubbed e2e did not touch host home/work bait" grep -qx HOSTKEEP "$HOST_BAIT/home/runner/work/file"
+check "stubbed e2e did not touch host apt bait" grep -qx HOSTKEEP "$HOST_BAIT/var/cache/apt/archives/pkg.deb"
+check "stubbed e2e did not touch host journal bait" grep -qx HOSTKEEP "$HOST_BAIT/var/log/journal/system.journal"
+check "stubbed e2e detach ran with the loop set" grep -q 'loop=/dev/loop99' "$E2E_DETACH"
+check_eq "stubbed e2e cleared ATTACHED_LOOP" "" "${ATTACHED_LOOP:-}"
+check_eq "stubbed e2e cleared MOUNTPOINT" "" "${MOUNTPOINT:-}"
+check_eq "stubbed e2e kept ATTACHED_POOL from find_vm_disk" "seele-cow" "$ATTACHED_POOL"
+
+# Prove a subshell capture would have dropped attach state (the original bug).
+ATTACHED_LOOP=""
+ATTACHED_PARENT=""
+_sub="$(attach_disk_image "$STUB_IMG")"
+check_eq "\$(attach_disk_image) drops ATTACHED_LOOP in the parent" "" "${ATTACHED_LOOP:-}"
+attach_disk_image "$STUB_IMG"
+check_eq "attach_disk_image as a statement sets ATTACHED_LOOP" "/dev/loop99" "$ATTACHED_LOOP"
+ATTACHED_LOOP=""
+ATTACHED_PARENT=""
+
+eval "$_real_assert_owned"
+eval "$_real_vm_state"
+eval "$_real_disk_is_held"
+eval "$_real_reclaim_stale"
+eval "$_real_cleanup_stale"
+eval "$_real_print_host_df"
+eval "$_real_print_pool"
+eval "$_real_trim_pool"
+eval "$_real_find_vm_disk"
+eval "$_real_attach"
+eval "$_real_mount_guest"
+eval "$_real_detach_disk"
+unset -f fstrim
+
+echo
+echo "== real ext4 loop end-to-end =="
+
+run_real_loop_e2e() {
+  local img populate="$WORK/populate" vm=loop-vm
+  local mp guest_check before_kb after_kb dropped_kb file_kb=51200
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  dd if=/dev/zero of="$img" bs=1M count=128 status=none
+  mkfs.ext4 -F -q "$img"
+
+  mkdir -p "$populate"
+  mount -o loop "$img" "$populate"
+  make_guest "$populate"
+  dd if=/dev/urandom of="$populate/opt/actions-runner/_work/big.bin" \
+    bs=1M count=50 status=none
+  umount "$populate"
+
+  guest_root_is_mounted() {
+    local p="$1"
+    [[ -n "$p" ]] || return 1
+    if command -v mountpoint >/dev/null 2>&1; then
+      mountpoint -q "$p"
+    else
+      grep -q " $p " /proc/mounts 2>/dev/null
+    fi
+  }
+  assert_owned_runner_vm() { return 0; }
+  vm_state() { printf 'STOPPED\n'; }
+  find_vm_pool() { printf 'seele-cow\n'; }
+  storage_driver() { printf 'dir\n'; }
+  disk_is_held() { return 1; }
+  print_host_df() { printf 'host-df %s\n' "$1"; }
+  print_pool_backing_usage() { return 0; }
+
+  local apply_mounts="$WORK/apply-mounts" guest_fstrim="$WORK/guest-fstrim.out"
+  eval "$(declare -f mount_guest_root | sed '1s/mount_guest_root/_orig_mount_guest_root/')"
+  mount_guest_root() {
+    _orig_mount_guest_root
+    awk -v mp="$MOUNTPOINT" '$2==mp {print}' /proc/mounts >"$apply_mounts"
+  }
+  fstrim() { command fstrim "$@" | tee -a "$guest_fstrim"; }
+
+  APPLY=1
+  START_AFTER=0
+  CURRENT_VM=""
+  ATTACHED_LOOP=""
+  MOUNTPOINT=""
+  before_kb="$(du -k "$img" | awk '{print $1}')"
+  rescue_vm "$vm"
+  after_kb="$(du -k "$img" | awk '{print $1}')"
+  dropped_kb=$((before_kb - after_kb))
+
+  check_not "apply mount lacks noload" grep -q noload "$apply_mounts"
+  check_not "apply mount lacks norecovery" grep -q norecovery "$apply_mounts"
+  check "apply mount is read-write" grep -q ' rw,' "$apply_mounts"
+  check "fstrim -v succeeded on the loop-backed ext4 guest" test -s "$guest_fstrim"
+  if ((dropped_kb >= file_kb * 7 / 10)); then
+    pass "sync+fstrim dropped ${dropped_kb}KiB of ${file_kb}KiB from the image (${before_kb} -> ${after_kb})"
+  else
+    fail "sync+fstrim dropped ${dropped_kb}KiB of ${file_kb}KiB from the image (${before_kb} -> ${after_kb})"
+  fi
+
+  check_eq "real loop e2e cleared ATTACHED_LOOP" "" "${ATTACHED_LOOP:-}"
+  check_eq "real loop e2e cleared MOUNTPOINT" "" "${MOUNTPOINT:-}"
+  check "real loop e2e left no losetup on the image" \
+    bash -c '[[ -z "$(losetup -j "$1" 2>/dev/null || true)" ]]' _ "$img"
+  mp="$(rescue_mountpoint_for "$vm")"
+  check_not "real loop e2e did not leave the guest mounted" grep -q " $mp " /proc/mounts
+
+  mkdir -p "$populate"
+  mount -o loop,ro "$img" "$populate"
+  guest_check="$populate"
+  check "real loop e2e deleted guest _work" test ! -e "$guest_check/opt/actions-runner/_work/job"
+  check "real loop e2e left guest credentials" test -f "$guest_check/opt/actions-runner/.credentials"
+  check "real loop e2e left guest docker volumes" test -f "$guest_check/var/lib/docker/volumes/keepme/_data/data"
+  umount "$populate"
+
+  check "real loop e2e did not touch host _work bait" grep -qx HOSTKEEP "$HOST_BAIT/opt/actions-runner/_work/file"
+  check "real loop e2e did not touch host home/work bait" grep -qx HOSTKEEP "$HOST_BAIT/home/runner/work/file"
+  check "real loop e2e did not touch host apt bait" grep -qx HOSTKEEP "$HOST_BAIT/var/cache/apt/archives/pkg.deb"
+  unset -f fstrim
+}
+
+run_signal_interrupt_e2e() {
+  local sig="$1"
+  local vm="sig-${sig}-vm" img populate ready leader mp
+  local helper="$WORK/sig-${sig}-run.sh" log="$WORK/sig-${sig}.log"
+  local pidfile="$WORK/sig-${sig}.pid"
+  populate="$WORK/sig-${sig}-pop"
+  ready="$WORK/sig-${sig}.ready"
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm" "$populate"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  dd if=/dev/zero of="$img" bs=1M count=64 status=none
+  mkfs.ext4 -F -q "$img"
+  mount -o loop "$img" "$populate"
+  make_guest "$populate"
+  umount "$populate"
+  rm -f "$ready" "$pidfile"
+
+  cat >"$helper" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+shopt -s inherit_errexit
+printf '%s\n' "\$\$" >"$pidfile"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/rescue-runner-disks.sh"
+RESCUE_MOUNT_ROOT="$RESCUE_MOUNT_ROOT"
+INCUS_STORAGE_ROOT="$INCUS_STORAGE_ROOT"
+INCUS_DISKS_DIR="$INCUS_DISKS_DIR"
+APPLY=1
+START_AFTER=0
+trap detach_disk EXIT
+trap 'exit 143' TERM INT
+assert_owned_runner_vm() { return 0; }
+vm_state() { printf 'STOPPED\\n'; }
+find_vm_pool() { printf 'seele-cow\\n'; }
+storage_driver() { printf 'dir\\n'; }
+print_host_df() { return 0; }
+print_pool_backing_usage() { return 0; }
+trim_pool_and_report() { return 0; }
+discover_owned_runner_vms() { printf '%s\\n' "$vm"; }
+rescue_guest_root() {
+  printf 'ready\\n' >"$ready"
+  sleep 60
+}
+rescue_all_owned
+EOF
+  chmod +x "$helper"
+
+  # Reset SIGINT to default before exec: a bash \`&\` child inherits SIG_IGN
+  # and a non-interactive shell cannot un-ignore it.
+  python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+os.setsid()
+os.execv("/bin/bash", ["bash", sys.argv[1]])' "$helper" >"$log" 2>&1 &
+  for _ in $(seq 1 80); do
+    [[ -f "$ready" && -s "$pidfile" ]] && break
+    sleep 0.25
+  done
+  leader="$(cat "$pidfile" 2>/dev/null || true)"
+  if [[ ! -f "$ready" || -z "$leader" ]]; then
+    [[ -n "$leader" ]] && { kill -KILL -"$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true; }
+    fail "all-VM SIG${sig}: guest cleanup never became ready ($(tail -n 8 "$log" 2>/dev/null))"
+    return 0
+  fi
+  kill -s "$sig" -- -"$leader" 2>/dev/null || kill -s "$sig" "$leader" 2>/dev/null || true
+  for _ in $(seq 1 40); do
+    kill -0 "$leader" 2>/dev/null || break
+    sleep 0.25
+  done
+  if kill -0 "$leader" 2>/dev/null; then
+    kill -KILL -"$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true
+    fail "all-VM SIG${sig}: helper process still running after the signal"
+  else
+    pass "all-VM SIG${sig}: helper process exited"
+  fi
+  sleep 0.5
+  mp="$(rescue_mountpoint_for "$vm")"
+  if grep -q " $mp " /proc/mounts 2>/dev/null; then
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+    fail "all-VM SIG${sig}: leftover mount $mp"
+  else
+    pass "all-VM SIG${sig}: no leftover mount"
+  fi
+  local loops
+  loops="$(losetup -j "$img" 2>/dev/null || true)"
+  if [[ -n "$loops" ]]; then
+    local loopdev
+    loopdev="$(awk -F: 'NR==1 {print $1}' <<<"$loops")"
+    [[ -n "$loopdev" ]] && losetup -d "$loopdev" 2>/dev/null || true
+    fail "all-VM SIG${sig}: leftover loop $loops"
+  else
+    pass "all-VM SIG${sig}: no leftover loop"
+  fi
+}
+
+if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1; then
+  run_real_loop_e2e
+  echo
+  echo "== all-VM SIGTERM/SIGINT leave no attach =="
+  if command -v python3 >/dev/null 2>&1; then
+    run_signal_interrupt_e2e TERM
+    run_signal_interrupt_e2e INT
+  else
+    pass "signal e2e skipped (python3 not available)"
+  fi
+else
+  pass "real loop e2e skipped (need root, losetup, mkfs.ext4); stubbed e2e still ran"
+fi
+
+echo
+echo "== prevention wiring =="
+
+check "the guest cleaner is valid bash" bash -n "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "cleanup points STOPPED/ERROR VMs at rescue" \
+  grep -q 'rescue-runner-disks.sh --vm' "$SCRIPT_DIR/cleanup-runner-disks.sh"
+check "the provisioner enforces MIN_HOST_FREE_GIB" \
+  grep -q 'MIN_HOST_FREE_GIB' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "the provisioner refuses a pool that would eat the host reserve" \
+  grep -q 'required reserve is' "$SCRIPT_DIR/provision-seele-runners.sh"
+check "heal skips pool growth when the host is critically full" \
+  grep -q 'Not growing pool' "$SCRIPT_DIR/heal-runners.sh"
+check "heal prints the rescue command instead of running it" \
+  grep -q 'sudo ./rescue-runner-disks.sh --apply' "$SCRIPT_DIR/heal-runners.sh"
+check_not "heal does not execute rescue --apply unattended" \
+  grep -E 'rescue-runner-disks\.sh" --apply' "$SCRIPT_DIR/heal-runners.sh"
+check "heal validates MIN_HOST_FREE_GIB" \
+  grep -q 'MIN_HOST_FREE_GIB must be a positive integer' "$SCRIPT_DIR/heal-runners.sh"
+check "status warns on host disks at 85%" \
+  grep -q 'HOST_WARN_PERCENT=85' "$SCRIPT_DIR/runner-fleet-status.sh"
+check "README documents the rescue commands" \
+  grep -q 'sudo ./rescue-runner-disks.sh --apply --start --vm selee-trotter-01' \
+    "$SCRIPT_DIR/README.md"
+check "README notes rescue cannot help if the pool fs fails to mount" \
+  grep -q 'pool filesystem itself fails to mount' "$SCRIPT_DIR/README.md"
+check "near-zero space uses btrfs filesystem usage" \
+  grep -q 'btrfs filesystem usage' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+STATUS_REPORT="$(bash -c '
+  set -Eeuo pipefail
+  status_script="$1"
+  # shellcheck source=/dev/null
+  source "$status_script"
+  WARNINGS=()
+  percent_warning "host root disk" 84 85 95
+  printf "count84=%s\n" "${#WARNINGS[@]}"
+  WARNINGS=()
+  percent_warning "host root disk" 85 85 95
+  printf "count85=%s\n" "${#WARNINGS[@]}"
+  printf "warn85=%s\n" "${WARNINGS[0]}"
+  WARNINGS=()
+  percent_warning "Incus pool seele-cow" 95 85 95
+  printf "warn95=%s\n" "${WARNINGS[0]}"
+' _ "$SCRIPT_DIR/runner-fleet-status.sh")"
+check_eq "84% is below the host warning threshold" "0" "$(sed -n "s/^count84=//p" <<<"$STATUS_REPORT")"
+check_eq "85% raises an orange host warning" "1" "$(sed -n "s/^count85=//p" <<<"$STATUS_REPORT")"
+check "the 85% warning is orange" grep -q "🟠" <<<"$STATUS_REPORT"
+check "95% raises a red pool warning" grep -q "🔴" <<<"$STATUS_REPORT"
+
+echo
+printf 'passed: %s   failed: %s\n' "$PASSED" "$FAILED"
+((FAILED == 0))

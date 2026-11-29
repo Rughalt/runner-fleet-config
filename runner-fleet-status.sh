@@ -7,6 +7,10 @@ WATCH_SECONDS=0
 SHOW_DOCKER=1
 readonly POTATO_STATE=/etc/runner-fleet-config/potato-runner.json
 readonly POTATO_GITHUB_DIR=/opt/actions-runner
+readonly HOST_WARN_PERCENT=85
+readonly HOST_CRITICAL_PERCENT=95
+readonly DISK_WARN_PERCENT=80
+readonly DISK_CRITICAL_PERCENT=90
 
 usage() {
   cat <<'EOF'
@@ -25,26 +29,26 @@ project, Incus storage pools, and a managed direct potato runner when present.
 EOF
 }
 
-while (($#)); do
-  case "$1" in
-    --watch)
-      (($# >= 2)) || { printf 'ERROR: --watch requires seconds.\n' >&2; exit 1; }
-      WATCH_SECONDS="$2"; shift 2
-      ;;
-    --no-docker) SHOW_DOCKER=0; shift ;;
-    --help|-h) usage; exit 0 ;;
-    *) printf 'ERROR: unknown option: %s\n' "$1" >&2; exit 1 ;;
-  esac
-done
-
-[[ "$WATCH_SECONDS" =~ ^[0-9]+$ ]] || { printf 'ERROR: --watch must be an integer.\n' >&2; exit 1; }
-((WATCH_SECONDS == 0 || WATCH_SECONDS >= 2)) || { printf 'ERROR: --watch minimum is 2 seconds.\n' >&2; exit 1; }
-
-if [[ $EUID -ne 0 ]]; then
-  printf 'WARNING: not running as root; Incus or local-runner details may be unavailable.\n' >&2
-fi
+parse_args() {
+  WATCH_SECONDS=0
+  SHOW_DOCKER=1
+  while (($#)); do
+    case "$1" in
+      --watch)
+        (($# >= 2)) || { printf 'ERROR: --watch requires seconds.\n' >&2; exit 1; }
+        WATCH_SECONDS="$2"; shift 2
+        ;;
+      --no-docker) SHOW_DOCKER=0; shift ;;
+      --help|-h) usage; exit 0 ;;
+      *) printf 'ERROR: unknown option: %s\n' "$1" >&2; exit 1 ;;
+    esac
+  done
+  [[ "$WATCH_SECONDS" =~ ^[0-9]+$ ]] || { printf 'ERROR: --watch must be an integer.\n' >&2; exit 1; }
+  ((WATCH_SECONDS == 0 || WATCH_SECONDS >= 2)) || { printf 'ERROR: --watch minimum is 2 seconds.\n' >&2; exit 1; }
+}
 
 declare -a WARNINGS=()
+declare -A SEEN_MOUNTS=()
 
 human_bytes() {
   local bytes="${1:-0}"
@@ -56,11 +60,11 @@ human_bytes() {
 }
 
 percent_warning() {
-  local label="$1" percent="${2%%%}"
+  local label="$1" percent="${2%%%}" warn_at="${3:-$DISK_WARN_PERCENT}" crit_at="${4:-$DISK_CRITICAL_PERCENT}"
   [[ "$percent" =~ ^[0-9]+$ ]] || return 0
-  if ((percent >= 90)); then
+  if ((percent >= crit_at)); then
     WARNINGS+=("🔴 $label is ${percent}% full")
-  elif ((percent >= 80)); then
+  elif ((percent >= warn_at)); then
     WARNINGS+=("🟠 $label is ${percent}% full")
   fi
 }
@@ -110,14 +114,26 @@ expanded_limit() {
     | awk -v key="$key:" '$1 == key {gsub(/"/, "", $2); print $2; exit}'
 }
 
+print_mount_usage() {
+  local label="$1" path="$2" size used free pct device
+  [[ -e "$path" ]] || return 0
+  device="$(df -P "$path" 2>/dev/null | awk 'NR==2 {print $1}')"
+  [[ -n "$device" ]] || return 0
+  [[ -z "${SEEN_MOUNTS[$device]:-}" ]] || return 0
+  SEEN_MOUNTS[$device]=1
+  read -r size used free pct < <(df -hP "$path" | awk 'NR==2 {print $2,$3,$4,$5}')
+  printf '%s: %s / %s used, %s free (%s)\n' "$label" "$used" "$size" "$free" "$pct"
+  percent_warning "$label" "$pct" "$HOST_WARN_PERCENT" "$HOST_CRITICAL_PERCENT"
+}
+
 print_host() {
   local hostname kernel cpus load uptime mem_used mem_total swap_used swap_total
-  local root_size root_used root_free root_pct docker
+  local docker
+  SEEN_MOUNTS=()
   hostname="$(hostname -s)"; kernel="$(uname -r)"; cpus="$(nproc)"; load="$(awk '{print $1}' /proc/loadavg)"
   uptime="$(uptime -p 2>/dev/null | sed 's/^up //' || true)"
   read -r mem_total mem_used < <(free -b | awk '/^Mem:/ {print $2, $3}')
   read -r swap_total swap_used < <(free -b | awk '/^Swap:/ {print $2, $3}')
-  read -r root_size root_used root_free root_pct < <(df -hP / | awk 'NR==2 {print $2,$3,$4,$5}')
   docker="$(docker_summary_local)"
 
   printf '🪐 HOST  %s  | kernel %s | uptime %s\n' "$hostname" "$kernel" "${uptime:-unknown}"
@@ -125,9 +141,10 @@ print_host() {
   printf 'RAM: %s / %s    Swap: %s / %s\n' \
     "$(human_bytes "$mem_used")" "$(human_bytes "$mem_total")" \
     "$(human_bytes "$swap_used")" "$(human_bytes "$swap_total")"
-  printf 'Root disk: %s / %s used, %s free (%s)\n' "$root_used" "$root_size" "$root_free" "$root_pct"
+  print_mount_usage "host root disk" /
+  print_mount_usage "host /var" /var
+  print_mount_usage "host /var/lib/incus" /var/lib/incus
   printf 'Host Docker: %s\n' "${docker:-empty}"
-  percent_warning "host root disk" "$root_pct"
   if ((swap_total > 0 && swap_used * 100 / swap_total >= 70)); then
     WARNINGS+=("🟠 host swap usage is $((swap_used * 100 / swap_total))%")
   fi
@@ -165,7 +182,7 @@ print_storage_pools() {
     if [[ "$raw_used" =~ ^[0-9]+$ && "$raw_total" =~ ^[1-9][0-9]*$ ]]; then
       used="$(human_bytes "$raw_used")"; total="$(human_bytes "$raw_total")"
       pct="$((raw_used * 100 / raw_total))%"
-      percent_warning "Incus pool $pool" "$pct"
+      percent_warning "Incus pool $pool" "$pct" "$HOST_WARN_PERCENT" "$HOST_CRITICAL_PERCENT"
     fi
     rows+=("$pool\t${driver:-?}\t$used\t$total\t$pct")
   done
@@ -277,13 +294,23 @@ render() {
   fi
 }
 
-if ((WATCH_SECONDS == 0)); then
-  render
-else
-  while :; do
-    command -v clear >/dev/null 2>&1 && clear || printf '\033[2J\033[H'
+status_main() {
+  if ((WATCH_SECONDS == 0)); then
     render
-    printf '\nRefreshing every %ss; Ctrl+C to stop.\n' "$WATCH_SECONDS"
-    sleep "$WATCH_SECONDS"
-  done
+  else
+    while :; do
+      command -v clear >/dev/null 2>&1 && clear || printf '\033[2J\033[H'
+      render
+      printf '\nRefreshing every %ss; Ctrl+C to stop.\n' "$WATCH_SECONDS"
+      sleep "$WATCH_SECONDS"
+    done
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  parse_args "$@"
+  if [[ $EUID -ne 0 ]]; then
+    printf 'WARNING: not running as root; Incus or local-runner details may be unavailable.\n' >&2
+  fi
+  status_main
 fi

@@ -30,7 +30,7 @@ load_local_env() {
       INCUS_NETWORK|INCUS_PROFILE|INCUS_STORAGE_POOL|INCUS_STORAGE_DRIVER|INCUS_STORAGE_SOURCE|\
       CONFIRM_STORAGE_SOURCE|POOL_SIZE_GIB|VM_CPUS|VM_MEMORY|VM_DISK|RUNNER_VERSION|RUNNER_LABELS|\
       APT_FORCE_IPV4|REPLACE_OFFLINE_RUNNER|SKIP_RESOURCE_CHECKS|MIN_HOST_CPUS|\
-      MIN_HOST_RAM_MIB|MIN_HOST_DISK_GIB|FORGEJO_URL|FORGEJO_TOKEN|FORGEJO_API_TOKEN|\
+      MIN_HOST_RAM_MIB|MIN_HOST_DISK_GIB|MIN_HOST_FREE_GIB|FORGEJO_URL|FORGEJO_TOKEN|FORGEJO_API_TOKEN|\
       FORGEJO_RUNNER_VERSION|FORGEJO_RUNNER_COUNT|FORGEJO_RUNNER_PREFIX|FORGEJO_SCOPE|\
       FORGEJO_LABELS|RUNNER_PROVIDER|HOST_SWAP_SIZE|GUEST_SWAP_SIZE|DAILY_CLEANUP|\
       DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION)
@@ -88,6 +88,7 @@ SKIP_RESOURCE_CHECKS="${SKIP_RESOURCE_CHECKS:-0}"
 MIN_HOST_CPUS="${MIN_HOST_CPUS:-4}"
 MIN_HOST_RAM_MIB="${MIN_HOST_RAM_MIB:-7168}"
 MIN_HOST_DISK_GIB="${MIN_HOST_DISK_GIB:-30}"
+MIN_HOST_FREE_GIB="${MIN_HOST_FREE_GIB:-12}"
 
 readonly SCRIPT_NAME="${0##*/}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -140,6 +141,7 @@ Common settings:
                           installs JDK 17, Android SDK pieces, and Flutter.
   INCUS_STORAGE_POOL=name  Reuse an existing Incus btrfs/lvm/zfs pool.
   POOL_SIZE_GIB=40         Size for a new safe loop-backed pool.
+  MIN_HOST_FREE_GIB=12     Host free-space reserve a new loop pool must leave.
   RUNNER_VERSION=latest    Or pin, for example 2.328.0 (without "v").
   FORGEJO_SCOPE=global     Or user, org:NAME, repo:OWNER/REPO.
   FORGEJO_LABELS=...       Default: docker:docker://node:20-bookworm.
@@ -172,6 +174,7 @@ esac
 [[ "$RUNNER_LABELS" =~ ^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*$ ]] \
   || die "RUNNER_LABELS must be a comma-separated list of simple GitHub labels."
 [[ "$MIN_HOST_RAM_MIB" =~ ^[1-9][0-9]*$ ]] || die "MIN_HOST_RAM_MIB must be a positive integer."
+[[ "$MIN_HOST_FREE_GIB" =~ ^[1-9][0-9]*$ ]] || die "MIN_HOST_FREE_GIB must be a positive integer."
 [[ "$INCUS_STORAGE_DRIVER" =~ ^(auto|btrfs|lvm|zfs)$ ]] || die "Unsupported INCUS_STORAGE_DRIVER."
 [[ "$HOST_SWAP_SIZE" =~ ^(0|[1-9][0-9]*[MG])$ ]] || die "HOST_SWAP_SIZE must be 0 or look like 2G/2048M."
 [[ "$GUEST_SWAP_SIZE" =~ ^(0|[1-9][0-9]*[MG])$ ]] || die "GUEST_SWAP_SIZE must be 0 or look like 1G/1024M."
@@ -581,12 +584,18 @@ ensure_incus_foundation() {
     if [[ -z "$POOL_SIZE_GIB" ]]; then
       # Keep roughly 40% of the host filesystem outside the loop pool for
       # host swap, package updates, logs and emergency headroom. The previous
-      # free-minus-10 policy was too aggressive on small VPS disks.
+      # free-minus-10 policy was too aggressive on small VPS disks. Never
+      # grow past host free space minus MIN_HOST_FREE_GIB.
       POOL_SIZE_GIB=$(( free_gib * 60 / 100 ))
       (( POOL_SIZE_GIB > 40 )) && POOL_SIZE_GIB=40
-      (( POOL_SIZE_GIB >= 20 )) || die "Not enough free space for a 20 GiB Incus pool."
+      if (( free_gib > MIN_HOST_FREE_GIB )); then
+        (( POOL_SIZE_GIB > free_gib - MIN_HOST_FREE_GIB )) && POOL_SIZE_GIB=$(( free_gib - MIN_HOST_FREE_GIB ))
+      fi
+      (( POOL_SIZE_GIB >= 20 )) || die "Not enough free space for a 20 GiB Incus pool while keeping ${MIN_HOST_FREE_GIB} GiB host reserve."
     fi
     [[ "$POOL_SIZE_GIB" =~ ^[1-9][0-9]*$ ]] || die "POOL_SIZE_GIB must be an integer."
+    (( POOL_SIZE_GIB + MIN_HOST_FREE_GIB <= free_gib )) \
+      || die "POOL_SIZE_GIB=${POOL_SIZE_GIB} would leave only $((free_gib - POOL_SIZE_GIB)) GiB on the host; required reserve is ${MIN_HOST_FREE_GIB} GiB."
     create_storage_pool "$pool" "$INCUS_STORAGE_DRIVER" "$POOL_SIZE_GIB"
     driver="$(storage_driver "$pool")"
   fi
