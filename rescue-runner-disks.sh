@@ -21,8 +21,21 @@ APPLY=0
 START_AFTER=0
 FSCK_ONLY=0
 RESTART_AFTER_FSCK=0
+LEFT_STOPPED_HINT=""
 TARGET_VM=""
 MODE=all
+
+emit_left_stopped_hint() {
+  [[ -n "${LEFT_STOPPED_HINT:-}" ]] || return 0
+  printf 'VM left STOPPED; after fixing run: incus start %s\n' "$LEFT_STOPPED_HINT" >&2
+}
+
+# After a stuck RUNNING VM is force-stopped, later die/failure must say how to start it.
+die() {
+  printf '\n❌ ERROR: %s\n' "$*" >&2
+  emit_left_stopped_hint
+  exit 1
+}
 readonly RESCUE_LOCK_FILE=/run/lock/runner-fleet-rescue.lock
 readonly SEELE_LOCK_FILE=/run/lock/seele-runners.lock
 readonly JOURNAL_MAX_AGE_DAYS=7
@@ -775,13 +788,16 @@ run_e2fsck() {
 
 # Offline e2fsck -fy, re-run until clean, capped at FSCK_MAX_PASSES.
 # Dry-run reports only. Never runs against a mounted filesystem.
+# Empty/unknown fstype still runs e2fsck (a damaged primary superblock hides TYPE).
 fsck_ext_partition() {
   local part="$1" fstype="${2:-}" pass rc outcome
   [[ -n "$part" ]] || die "fsck_ext_partition: empty device."
   if [[ -z "$fstype" ]]; then
     fstype="$(blk_fstype "$part")"
   fi
-  if [[ -n "$fstype" ]] && ! fstype_is_ext "$fstype"; then
+  if [[ -z "$fstype" ]]; then
+    printf 'Filesystem type of %s is unknown; running e2fsck anyway.\n' "$part"
+  elif ! fstype_is_ext "$fstype"; then
     printf 'Skipping e2fsck on %s (fstype %s; only ext2/3/4).\n' "$part" "$fstype"
     return 0
   fi
@@ -814,8 +830,7 @@ fsck_ext_partition() {
         printf 'e2fsck pass %s/%s: errors corrected on %s (exit %s).\n' \
           "$pass" "$FSCK_MAX_PASSES" "$part" "$rc"
         if ((pass == FSCK_MAX_PASSES)); then
-          printf 'e2fsck finished after %s passes with corrected errors on %s.\n' \
-            "$FSCK_MAX_PASSES" "$part"
+          warn "e2fsck still reported corrected errors after $FSCK_MAX_PASSES passes on $part (exit $rc); filesystem is not fully clean."
           return 0
         fi
         ;;
@@ -828,6 +843,10 @@ fsck_ext_partition() {
         warn "Retrying e2fsck on $part (pass $((pass + 1))/$FSCK_MAX_PASSES)."
         ;;
       operational)
+        # Exit 8 is e2fsck's operational error: abort this VM, do not retry.
+        if ((rc == 8)); then
+          die "e2fsck aborted on $part (exit 8). Aborting rescue of '${CURRENT_VM:-unknown}'."
+        fi
         die "e2fsck operational error on $part (exit $rc). Aborting rescue of '${CURRENT_VM:-unknown}'."
         ;;
       *)
@@ -846,12 +865,29 @@ rescue_fsck_repair_cmd() {
   printf 'sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm %s' "$1"
 }
 
+# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
+incus_console_show_log() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus console --show-log "$1" 2>/dev/null || true
+  else
+    timeout 15 incus console --show-log "$1" 2>/dev/null || true
+  fi
+}
+
+incus_agent_ping() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus exec "$1" -- true >/dev/null 2>&1
+  else
+    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
+  fi
+}
+
 vm_console_log() {
-  incus console --show-log "$1" 2>/dev/null || true
+  incus_console_show_log "$1"
 }
 
 vm_agent_reachable() {
-  incus exec "$1" -- true >/dev/null 2>&1
+  incus_agent_ping "$1"
 }
 
 vm_seconds_since_last_used() {
@@ -891,7 +927,9 @@ list_candidate_partitions() {
     case "$label" in
       rootfs|root) labelled+=("$name") ;;
       *)
-        if fstype_is_guest_root "$fstype"; then
+        if partition_has_root_name "$name"; then
+          labelled+=("$name")
+        elif fstype_is_guest_root "$fstype"; then
           fs+=("$name")
         else
           unknown+=("$name")
@@ -911,7 +949,9 @@ list_candidate_partitions() {
       case "$label" in
         rootfs|root) labelled+=("$p") ;;
         *)
-          if fstype_is_guest_root "$fstype"; then
+          if partition_has_root_name "$p"; then
+            labelled+=("$p")
+          elif fstype_is_guest_root "$fstype"; then
             fs+=("$p")
           else
             unknown+=("$p")
@@ -929,6 +969,20 @@ list_candidate_partitions() {
 partition_looks_like_root() {
   local mp="$1"
   [[ -e "$mp/etc/os-release" || -d "$mp/opt/actions-runner" || -d "$mp/home/runner" ]]
+}
+
+partition_has_root_name() {
+  local part="$1" label partlabel
+  [[ -n "$part" ]] || return 1
+  label="$(lsblk -nrno LABEL "$part" 2>/dev/null | head -n1 || true)"
+  partlabel="$(lsblk -nrno PARTLABEL "$part" 2>/dev/null | head -n1 || true)"
+  case "$label" in
+    rootfs|root) return 0 ;;
+  esac
+  case "$partlabel" in
+    rootfs|root) return 0 ;;
+  esac
+  return 1
 }
 
 try_mount_ro() {
@@ -984,11 +1038,14 @@ mount_guest_rw() {
 }
 
 # Pick the guest root partition and leave it unmounted so e2fsck can run.
-# Prefer a candidate that RO-mounts and looks like root; fall back to the
-# first unmountable ext filesystem (too corrupt to probe).
+# Prefer a candidate that RO-mounts and looks like root. If none do, fall
+# back in order: filesystem/GPT label rootfs|root; an ext partition that
+# mounted but did not look like root; the only remaining non-vfat/non-swap
+# partition. A damaged superblock or unlinked /etc must still reach e2fsck.
 select_rootfs_partition() {
-  local parent="${ATTACHED_PARENT:-}" mp="${MOUNTPOINT:-}" part fstype fallback=""
-  local -a parts=()
+  local parent="${ATTACHED_PARENT:-}" mp="${MOUNTPOINT:-}" part fstype
+  local labelled_part="" mounted_not_root=""
+  local -a parts=() usable=()
   [[ -n "$parent" ]] || die "select_rootfs_partition: disk is not attached (empty ATTACHED_PARENT)."
   [[ -n "$mp" ]] || die "select_rootfs_partition: MOUNTPOINT is empty."
   wait_for_partitions "$parent" || true
@@ -1003,6 +1060,10 @@ select_rootfs_partition() {
     [[ -n "$part" ]] || continue
     fstype="$(blk_fstype "$part")"
     fstype_is_skipped "$fstype" && continue
+    usable+=("$part")
+    if partition_has_root_name "$part"; then
+      [[ -n "$labelled_part" ]] || labelled_part="$part"
+    fi
     if try_mount_ro "$part" "$mp" "$fstype"; then
       if partition_looks_like_root "$mp"; then
         umount "$mp" \
@@ -1011,13 +1072,24 @@ select_rootfs_partition() {
         return 0
       fi
       umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-    elif fstype_is_ext "$fstype"; then
-      [[ -n "$fallback" ]] || fallback="$part"
+      if fstype_is_ext "$fstype" || [[ -z "$fstype" ]]; then
+        [[ -n "$mounted_not_root" ]] || mounted_not_root="$part"
+      fi
     fi
   done
-  if [[ -n "$fallback" ]]; then
-    warn "Could not mount a guest root read-only on $parent; using unmountable ext filesystem $fallback for fsck."
-    ATTACHED_PARTITION="$fallback"
+  if [[ -n "$labelled_part" ]]; then
+    warn "No candidate looked like a guest root; using labelled rootfs/root partition $labelled_part for fsck."
+    ATTACHED_PARTITION="$labelled_part"
+    return 0
+  fi
+  if [[ -n "$mounted_not_root" ]]; then
+    warn "No candidate looked like a guest root; using ext filesystem $mounted_not_root that mounted read-only for fsck."
+    ATTACHED_PARTITION="$mounted_not_root"
+    return 0
+  fi
+  if ((${#usable[@]} == 1)); then
+    warn "No candidate looked like a guest root; using the only remaining non-vfat, non-swap partition ${usable[0]} for fsck."
+    ATTACHED_PARTITION="${usable[0]}"
     return 0
   fi
   die "Could not find a guest root filesystem on $parent."
@@ -1043,10 +1115,12 @@ mount_guest_root() {
   fi
   if [[ "$APPLY" == 1 ]]; then
     mount_guest_rw "$ATTACHED_PARTITION" "$mp"
-  else
-    try_mount_ro "$ATTACHED_PARTITION" "$mp" "$fstype" \
-      || die "Could not mount $ATTACHED_PARTITION read-only at $mp."
+    return 0
   fi
+  if try_mount_ro "$ATTACHED_PARTITION" "$mp" "$fstype"; then
+    return 0
+  fi
+  printf 'dry-run: would run e2fsck -fy; cannot preview cleanup\n'
 }
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1251,7 @@ prepare_vm_for_attach() {
         rescue_log "Force-stopping initramfs-fsck stuck VM $vm."
         incus stop "$vm" --force \
           || die "incus stop --force failed for stuck VM '$vm'; refusing to attach a disk that may still be in use."
+        LEFT_STOPPED_HINT="$vm"
         return 0
       fi
       warn "Skipping '$vm': it is RUNNING. Use: sudo ./cleanup-runner-disks.sh --vm $vm"
@@ -1210,8 +1285,9 @@ start_vm_after_rescue() {
   local vm="$1" service
   rescue_log "Starting $vm after rescue."
   incus start "$vm" || die "incus start failed for '$vm' after rescue."
+  LEFT_STOPPED_HINT=""
   local tries=90
-  until incus exec "$vm" -- true >/dev/null 2>&1; do
+  until incus_agent_ping "$vm"; do
     tries=$((tries - 1))
     ((tries > 0)) || die "'$vm' started but its Incus agent did not become ready."
     sleep 2
@@ -1239,6 +1315,7 @@ rescue_vm() {
   local vm="$1" state disk rc start_after
   CURRENT_VM="$vm"
   RESTART_AFTER_FSCK=0
+  LEFT_STOPPED_HINT=""
   assert_owned_runner_vm "$vm"
   state="$(vm_state "$vm")"
   rescue_log "Target VM: $vm (state ${state:-unknown})"
@@ -1250,11 +1327,13 @@ rescue_vm() {
   # Do not wrap find_vm_disk in $(...): it sets ATTACHED_POOL in this shell.
   find_vm_disk "$vm" >/dev/null || {
     warn "Could not locate the root disk for '$vm' under $INCUS_STORAGE_ROOT."
+    emit_left_stopped_hint
     return 1
   }
   disk="$VM_DISK_IMAGE"
   [[ -n "$disk" ]] || {
     warn "Could not locate the root disk for '$vm' under $INCUS_STORAGE_ROOT."
+    emit_left_stopped_hint
     return 1
   }
   printf 'Disk image: %s\n' "$disk"
@@ -1276,7 +1355,7 @@ rescue_vm() {
       printf 'fsck-only: would repair %s; skipped allowlisted cleanup and fstrim.\n' \
         "${ATTACHED_PARTITION:-?}"
     fi
-  else
+  elif guest_root_is_mounted "$MOUNTPOINT"; then
     printf 'Mounted %s at %s\n' "${ATTACHED_PARTITION:-?}" "$MOUNTPOINT"
     assert_guest_mounted
     rescue_guest_root "$MOUNTPOINT" "$vm"
@@ -1293,6 +1372,8 @@ rescue_vm() {
     else
       printf 'dry-run: would fstrim %s and the Incus pool mount\n' "$MOUNTPOINT"
     fi
+  elif [[ "$APPLY" == 1 ]]; then
+    die "Could not mount ${ATTACHED_PARTITION:-the guest root} after fsck."
   fi
 
   detach_disk

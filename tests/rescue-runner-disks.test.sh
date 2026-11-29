@@ -359,6 +359,17 @@ check_eq "apply force-stop of a stuck VM succeeds" "0" "$STUCK_APPLY_RC"
 check "apply force-stops an initramfs-fsck stuck VM" \
   grep -q 'stop stuck-vm --force' "$INCUS_LOG"
 check_eq "apply marks a stuck VM to restart after fsck" "1" "$RESTART_AFTER_FSCK"
+check_eq "force-stop of a stuck VM records a STOPPED hint" "stuck-vm" "$LEFT_STOPPED_HINT"
+HINT_DIE_OUT="$(
+  LEFT_STOPPED_HINT=stuck-vm
+  die 'later failure after force-stop' 2>&1
+)" && HINT_DIE_RC=0 || HINT_DIE_RC=$?
+check_eq "die after a stuck force-stop still exits 1" "1" "$HINT_DIE_RC"
+check "die after a stuck force-stop prints the original error" \
+  grep -q 'later failure after force-stop' <<<"$HINT_DIE_OUT"
+check "die after a stuck force-stop says how to start the VM" \
+  grep -q 'VM left STOPPED; after fixing run: incus start stuck-vm' <<<"$HINT_DIE_OUT"
+LEFT_STOPPED_HINT=""
 
 APPLY=0
 RESTART_AFTER_FSCK=0
@@ -536,6 +547,92 @@ check "GPT with only a vfat ESP does not fall back to the whole disk" \
 check "the ESP-only error names the partition table" \
   grep -q 'Found a partition table on /dev/loop7' <<<"$ESP_OUT"
 eval "$_real_lsblk_rows"
+
+echo
+echo "== select_rootfs_partition fallbacks =="
+
+_real_wait_parts="$(declare -f wait_for_partitions)"
+_real_list_cands="$(declare -f list_candidate_partitions)"
+_real_blk_fstype="$(declare -f blk_fstype)"
+_real_try_mount_ro="$(declare -f try_mount_ro)"
+_real_looks_root="$(declare -f partition_looks_like_root)"
+_real_has_root_name="$(declare -f partition_has_root_name)"
+wait_for_partitions() { return 0; }
+mkdir -p "$WORK/probe-mnt"
+MOUNTPOINT="$WORK/probe-mnt"
+ATTACHED_PARENT=/dev/loop0
+ATTACHED_PARTITION=""
+
+list_candidate_partitions() { printf '/dev/loop0p1\n/dev/loop0p2\n'; }
+blk_fstype() {
+  case "$1" in
+    *p1) printf 'vfat\n' ;;
+    *) printf 'ext4\n' ;;
+  esac
+}
+try_mount_ro() { return 0; }
+partition_looks_like_root() { return 1; }
+partition_has_root_name() { [[ "$1" == /dev/loop0p2 ]]; }
+select_rootfs_partition >"$WORK/select-labelled.out" 2>&1 && SELECT_RC=0 || SELECT_RC=$?
+check_eq "labelled rootfs/root is used when nothing looks like root" "0" "$SELECT_RC"
+check_eq "labelled fallback selects p2" "/dev/loop0p2" "$ATTACHED_PARTITION"
+check "labelled fallback explains itself" \
+  grep -q 'using labelled rootfs/root partition /dev/loop0p2' "$WORK/select-labelled.out"
+
+list_candidate_partitions() { printf '/dev/loop0p2\n'; }
+partition_has_root_name() { return 1; }
+ATTACHED_PARTITION=""
+select_rootfs_partition >"$WORK/select-mounted.out" 2>&1 && SELECT_RC=0 || SELECT_RC=$?
+check_eq "ext that mounted but is not root is used next" "0" "$SELECT_RC"
+check_eq "mounted-not-root fallback selects p2" "/dev/loop0p2" "$ATTACHED_PARTITION"
+check "mounted-not-root fallback explains itself" \
+  grep -q 'that mounted read-only' "$WORK/select-mounted.out"
+
+try_mount_ro() { return 1; }
+blk_fstype() { printf '\n'; }
+partition_has_root_name() { return 1; }
+ATTACHED_PARTITION=""
+select_rootfs_partition >"$WORK/select-only.out" 2>&1 && SELECT_RC=0 || SELECT_RC=$?
+check_eq "the only remaining non-vfat partition is used last" "0" "$SELECT_RC"
+check_eq "only-remaining fallback selects p2" "/dev/loop0p2" "$ATTACHED_PARTITION"
+check "only-remaining fallback explains itself" \
+  grep -q 'only remaining non-vfat, non-swap partition /dev/loop0p2' "$WORK/select-only.out"
+
+list_candidate_partitions() { printf '/dev/loop0p2\n/dev/loop0p3\n'; }
+blk_fstype() { printf 'ext4\n'; }
+try_mount_ro() { return 1; }
+partition_has_root_name() { return 1; }
+ATTACHED_PARTITION=""
+if ( select_rootfs_partition ) >/dev/null 2>&1; then
+  fail "two unmountable unlabelled partitions still fail closed"
+else
+  pass "two unmountable unlabelled partitions still fail closed"
+fi
+
+eval "$_real_wait_parts"
+eval "$_real_list_cands"
+eval "$_real_blk_fstype"
+eval "$_real_try_mount_ro"
+eval "$_real_looks_root"
+eval "$_real_has_root_name"
+
+lsblk() {
+  case "$*" in
+    "-nrno LABEL /dev/fakep2") printf '\n' ;;
+    "-nrno PARTLABEL /dev/fakep2") printf 'rootfs\n' ;;
+    "-nrno LABEL /dev/fakep3") printf 'root\n' ;;
+    "-nrno PARTLABEL /dev/fakep3") printf '\n' ;;
+    "-nrno LABEL /dev/fakep4"|"-nrno PARTLABEL /dev/fakep4") printf '\n' ;;
+    *) printf '\n' ;;
+  esac
+}
+check "partition_has_root_name matches GPT PARTLABEL rootfs" partition_has_root_name /dev/fakep2
+check "partition_has_root_name matches filesystem label root" partition_has_root_name /dev/fakep3
+check_not "partition_has_root_name rejects an unlabelled partition" partition_has_root_name /dev/fakep4
+unset -f lsblk
+ATTACHED_PARENT=""
+ATTACHED_PARTITION=""
+MOUNTPOINT=""
 
 mkdir -p "$WORK/probe-mnt"
 PROBE_OUT="$(
@@ -1044,6 +1141,101 @@ run_gpt_loop_e2e() {
   unset -f _orig_mount_guest_root
 }
 
+stub_offline_loop_rescue() {
+  guest_root_is_mounted() {
+    local p="$1"
+    [[ -n "$p" ]] || return 1
+    if command -v mountpoint >/dev/null 2>&1; then
+      mountpoint -q "$p"
+    else
+      grep -q " $p " /proc/mounts 2>/dev/null
+    fi
+  }
+  assert_owned_runner_vm() { return 0; }
+  vm_state() { printf 'STOPPED\n'; }
+  find_vm_pool() { printf 'seele-cow\n'; }
+  storage_driver() { printf 'dir\n'; }
+  disk_is_held() { return 1; }
+  print_host_df() { return 0; }
+  print_pool_backing_usage() { return 0; }
+  trim_pool_and_report() { return 0; }
+}
+
+# Case (a): ext4 still RO-mounts but /etc /opt /home are gone, so it does
+# not "look like root". Rescue must still select it and run e2fsck.
+run_unlink_root_dirs_fsck_e2e() {
+  local img populate="$WORK/unlink-pop" vm=unlink-vm out rc=0
+  if ! command -v debugfs >/dev/null 2>&1; then
+    pass "unlink-/etc fsck e2e skipped (need debugfs)"
+    return 0
+  fi
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm" "$populate"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  dd if=/dev/zero of="$img" bs=1M count=64 status=none
+  mkfs.ext4 -F -q "$img"
+  mount -o loop "$img" "$populate"
+  make_guest "$populate"
+  umount "$populate"
+  debugfs -w -R 'unlink /etc' "$img" >/dev/null
+  debugfs -w -R 'unlink /opt' "$img" >/dev/null
+  debugfs -w -R 'unlink /home' "$img" >/dev/null
+  stub_offline_loop_rescue
+  APPLY=1
+  FSCK_ONLY=1
+  START_AFTER=0
+  CURRENT_VM=""
+  ATTACHED_LOOP=""
+  MOUNTPOINT=""
+  ATTACHED_PARTITION=""
+  out="$(rescue_vm "$vm" 2>&1)" || rc=$?
+  check_eq "unlinked /etc still reaches e2fsck (rescue exits 0)" "0" "$rc"
+  check_not "unlinked /etc is not reported as a missing guest root" \
+    grep -q 'Could not find a guest root filesystem' <<<"$out"
+  check "unlinked /etc falls back to the ext that mounted read-only" \
+    grep -q 'that mounted read-only' <<<"$out"
+  FSCK_ONLY=0
+}
+
+# Case (b): primary superblock magic at offset 1080 is zeroed. blkid sees
+# no TYPE, but e2fsck -fy recovers from a backup superblock.
+run_zeroed_superblock_magic_fsck_e2e() {
+  local img populate="$WORK/magic-pop" vm=magic-vm out rc=0 recovered=""
+  mkdir -p "$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm" "$populate"
+  img="$INCUS_STORAGE_ROOT/seele-cow/virtual-machines/$vm/root.img"
+  # Need a backup superblock (group 1 at 128MiB with 4k blocks).
+  truncate -s 256M "$img"
+  mkfs.ext4 -F -q "$img"
+  mount -o loop "$img" "$populate"
+  make_guest "$populate"
+  umount "$populate"
+  dd if=/dev/zero of="$img" bs=1 seek=1080 count=2 conv=notrunc status=none
+  recovered="$(blkid -c /dev/null -o value -s TYPE "$img" 2>/dev/null || true)"
+  check_eq "zeroed ext4 magic hides TYPE from blkid" "" "$recovered"
+  stub_offline_loop_rescue
+  APPLY=1
+  FSCK_ONLY=1
+  START_AFTER=0
+  CURRENT_VM=""
+  ATTACHED_LOOP=""
+  MOUNTPOINT=""
+  ATTACHED_PARTITION=""
+  out="$(rescue_vm "$vm" 2>&1)" || rc=$?
+  check_eq "zeroed superblock magic still reaches e2fsck (rescue exits 0)" "0" "$rc"
+  check_not "zeroed superblock magic is not reported as a missing guest root" \
+    grep -q 'Could not find a guest root filesystem' <<<"$out"
+  check "unknown fstype still runs e2fsck" \
+    grep -q 'running e2fsck anyway' <<<"$out"
+  mkdir -p "$populate"
+  if mount -o loop,ro "$img" "$populate" 2>/dev/null; then
+    check "e2fsck recovered a mountable root from the backup superblock" \
+      test -f "$populate/etc/os-release"
+    umount "$populate"
+  else
+    fail "e2fsck recovered a mountable root from the backup superblock"
+  fi
+  FSCK_ONLY=0
+}
+
 if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1 && command -v e2fsck >/dev/null 2>&1; then
   run_real_loop_e2e
   echo
@@ -1053,6 +1245,10 @@ if [[ $EUID -eq 0 ]] && command -v mkfs.ext4 >/dev/null 2>&1 && command -v loset
   else
     pass "GPT loop e2e skipped (need sfdisk and mkfs.vfat/fat)"
   fi
+  echo
+  echo "== corrupted root still reaches e2fsck =="
+  run_unlink_root_dirs_fsck_e2e
+  run_zeroed_superblock_magic_fsck_e2e
   echo
   echo "== all-VM SIGTERM/SIGINT leave no attach =="
   if command -v python3 >/dev/null 2>&1; then
@@ -1113,8 +1309,10 @@ check_eq "fixed then clean uses two passes" "2" "$FSCK_CALLS"
 : >"$FSCK_LOG"
 FSCK_CALLS=0
 FSCK_SEQ=(1 1 1)
-fsck_ext_partition /dev/fake-fixed-cap ext4 >/dev/null
+fsck_ext_partition /dev/fake-fixed-cap ext4 >"$WORK/fixed-cap.out" 2>&1
 check_eq "three fixed exits stop at the pass cap" "3" "$FSCK_CALLS"
+check "third pass still returning 1/2 warns that the filesystem is not fully clean" \
+  grep -q 'filesystem is not fully clean' "$WORK/fixed-cap.out"
 
 : >"$FSCK_LOG"
 FSCK_CALLS=0
@@ -1129,12 +1327,23 @@ check_eq "uncorrected fsck uses three passes then aborts" "3" "$(grep -c '^e2fsc
 : >"$FSCK_LOG"
 FSCK_CALLS=0
 FSCK_SEQ=(8)
-if ( fsck_ext_partition /dev/fake-ops ext4 ) >/dev/null 2>&1; then
-  fail "operational e2fsck exit aborts immediately"
-else
-  pass "operational e2fsck exit aborts immediately"
-fi
+OPS_OUT="$(
+  fsck_ext_partition /dev/fake-ops ext4 2>&1
+)" && OPS_RC=0 || OPS_RC=$?
+check_eq "operational e2fsck exit aborts immediately" "1" "$OPS_RC"
 check_eq "operational e2fsck does not retry" "1" "$(grep -c '^e2fsck ' "$FSCK_LOG")"
+check "exit 8 is reported as a clean abort" \
+  grep -q 'e2fsck aborted on /dev/fake-ops (exit 8)' <<<"$OPS_OUT"
+
+: >"$FSCK_LOG"
+FSCK_CALLS=0
+FSCK_SEQ=(0)
+_real_blk_for_unknown="$(declare -f blk_fstype)"
+blk_fstype() { printf '\n'; }
+fsck_ext_partition /dev/fake-unknown >"$WORK/unknown-fs.out" 2>&1
+check "empty fstype still runs e2fsck" grep -q 'running e2fsck anyway' "$WORK/unknown-fs.out"
+check_eq "empty fstype invokes e2fsck once" "1" "$FSCK_CALLS"
+eval "$_real_blk_for_unknown"
 
 : >"$FSCK_LOG"
 FSCK_CALLS=0
@@ -1168,6 +1377,33 @@ check "mount_guest_root fscks before the rw mount" \
     "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "select_rootfs_partition umounts before fsck" \
   grep -q 'refusing lazy umount before fsck' "$SCRIPT_DIR/rescue-runner-disks.sh"
+
+_real_select_root="$(declare -f select_rootfs_partition)"
+_real_fsck_ext="$(declare -f fsck_ext_partition)"
+_real_try_mount_for_dry="$(declare -f try_mount_ro)"
+_real_blk_for_dry="$(declare -f blk_fstype)"
+select_rootfs_partition() { ATTACHED_PARTITION=/dev/fake-unmountable; }
+fsck_ext_partition() { printf 'dry-run: would run e2fsck -fy on %s (up to %s passes)\n' "$1" "$FSCK_MAX_PASSES"; }
+try_mount_ro() { return 1; }
+blk_fstype() { printf 'ext4\n'; }
+APPLY=0
+FSCK_ONLY=0
+CURRENT_VM=dry-unmount
+ATTACHED_PARENT=/dev/loop0
+DRY_UNMOUNT_OUT="$(mount_guest_root 2>&1)" && DRY_UNMOUNT_RC=0 || DRY_UNMOUNT_RC=$?
+check_eq "dry-run unmountable root does not die" "0" "$DRY_UNMOUNT_RC"
+check "dry-run unmountable root reports cannot preview cleanup" \
+  grep -q 'would run e2fsck -fy; cannot preview cleanup' <<<"$DRY_UNMOUNT_OUT"
+check_not "dry-run unmountable root does not claim a missing guest root" \
+  grep -q 'Could not find a guest root filesystem' <<<"$DRY_UNMOUNT_OUT"
+eval "$_real_select_root"
+eval "$_real_fsck_ext"
+eval "$_real_try_mount_for_dry"
+eval "$_real_blk_for_dry"
+CURRENT_VM=""
+ATTACHED_PARENT=""
+ATTACHED_PARTITION=""
+APPLY=0
 
 echo
 echo "== stuck VM console detection =="
@@ -1207,6 +1443,20 @@ check "heal prints the fsck-only repair command" \
     "$SCRIPT_DIR/heal-runners.sh"
 check "heal reads the guest console log" \
   grep -q 'incus console --show-log' "$SCRIPT_DIR/heal-runners.sh"
+check "rescue wraps console show-log in timeout 15" \
+  grep -q 'timeout 15 incus console --show-log' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "rescue wraps agent ping in timeout 15" \
+  grep -q 'timeout 15 incus exec' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "status wraps console show-log in timeout 15" \
+  grep -q 'timeout 15 incus console --show-log' "$SCRIPT_DIR/runner-fleet-status.sh"
+check "status wraps agent ping in timeout 15" \
+  grep -q 'timeout 15 incus exec' "$SCRIPT_DIR/runner-fleet-status.sh"
+check "heal wraps console show-log in timeout 15" \
+  grep -q 'timeout 15 incus console --show-log' "$SCRIPT_DIR/heal-runners.sh"
+check "heal wraps agent ping in timeout 15" \
+  grep -q 'timeout 15 incus exec' "$SCRIPT_DIR/heal-runners.sh"
+check "heal wait_for_agent reads the console every 5th iteration" \
+  grep -q 'iter % 5' "$SCRIPT_DIR/heal-runners.sh"
 check_not "heal does not execute rescue --fsck-only unattended" \
   grep -E 'rescue-runner-disks\.sh" --apply --fsck-only' "$SCRIPT_DIR/heal-runners.sh"
 check "status reports INITRAMFS_FSCK health" \

@@ -262,6 +262,23 @@ owned_runner_vms() {
   done
 }
 
+# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
+incus_console_show_log() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus console --show-log "$1" 2>/dev/null || true
+  else
+    timeout 15 incus console --show-log "$1" 2>/dev/null || true
+  fi
+}
+
+incus_agent_ping() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus exec "$1" -- true >/dev/null 2>&1
+  else
+    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
+  fi
+}
+
 console_log_shows_initramfs_fsck() {
   local log="$1"
   grep -qE 'RUN fsck MANUALLY|\(initramfs\)' <<<"$log"
@@ -285,7 +302,7 @@ vm_seconds_since_last_used() {
 # MANUALLY"; a bare (initramfs) waits N minutes after last_used.
 vm_is_stuck_in_initramfs_fsck() {
   local vm="$1" log age
-  log="$(incus console --show-log "$vm" 2>/dev/null || true)"
+  log="$(incus_console_show_log "$vm")"
   grep -q 'RUN fsck MANUALLY' <<<"$log" && return 0
   console_log_shows_initramfs_fsck "$log" || return 1
   age="$(vm_seconds_since_last_used "$vm" || true)"
@@ -316,7 +333,7 @@ print_runner_vms() {
         WARNINGS+=("🔴 $vm is ${state:-unknown}")
         continue
       fi
-      if ! incus exec "$vm" -- true >/dev/null 2>&1; then
+      if ! incus_agent_ping "$vm"; then
         if vm_is_stuck_in_initramfs_fsck "$vm"; then
           health=INITRAMFS_FSCK
           WARNINGS+=("🔴 $vm is RUNNING but stuck in initramfs fsck")
@@ -414,7 +431,7 @@ print_disk_limits() {
       rows+=("$vm\t$provider\t${state:-?}")
       continue
     fi
-    if ! incus exec "$vm" -- true >/dev/null 2>&1; then
+    if ! incus_agent_ping "$vm"; then
       rows+=("$vm\t$provider\tagent-down")
       continue
     fi
