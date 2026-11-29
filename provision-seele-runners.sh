@@ -902,13 +902,16 @@ install_flutter_android_toolchain() {
     git clone --depth 1 --branch "${FLUTTER_VERSION:-3.44.1}" \
       https://github.com/flutter/flutter.git "$flutter_dir"
     chown -R runner:runner "$flutter_dir"
-    expected="$(git ls-remote https://github.com/flutter/flutter.git \
-      "refs/tags/${FLUTTER_VERSION:-3.44.1}^{}" \
-      "refs/tags/${FLUTTER_VERSION:-3.44.1}" \
-      "refs/heads/${FLUTTER_VERSION:-3.44.1}" | awk 'NF {print $1; exit}')"
+    ver="${FLUTTER_VERSION:-3.44.1}"
+    remote="$(git ls-remote https://github.com/flutter/flutter.git \
+      "refs/tags/${ver}^{}" "refs/tags/${ver}" "refs/heads/${ver}" || true)"
+    expected="$(awk '/\^\{\}/ {print $1; exit}' <<<"$remote")"
+    [[ -n "$expected" ]] || expected="$(awk 'NF {print $1; exit}' <<<"$remote")"
     actual="$(git -C "$flutter_dir" rev-parse HEAD)"
-    if [[ -n "$expected" && "$actual" != "$expected" ]]; then
-      echo "Flutter HEAD $actual does not match ${FLUTTER_VERSION:-3.44.1} ($expected)" >&2
+    if [[ -z "$expected" ]]; then
+      echo "warning: git ls-remote returned nothing for Flutter ${ver}; skipping HEAD check" >&2
+    elif [[ "$actual" != "$expected" ]]; then
+      echo "Flutter HEAD $actual does not match ${ver} ($expected)" >&2
       exit 1
     fi
   fi

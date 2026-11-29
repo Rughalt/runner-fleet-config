@@ -371,7 +371,7 @@ apply_runner_env_dropin() {
     source "$1"
     write_apply_runner_env_script "$2"
   ' bash "$SCRIPT_DIR/fix-runner-tools.sh" "$script"
-  "$script" "$service"
+  env RUNNER_USER="$RUNNER_USER" FIX_CACHE_OWNER="$RUNNER_USER" "$script" "$service"
 }
 
 install_github_runner() {

@@ -149,10 +149,11 @@ On each target it:
   `/usr/local/sbin/runner-daily-cleanup` (existing clones keep the old
   golden-image copy until this runs or they are rebuilt)
 - writes a systemd drop-in for `RUNNER_TOOL_CACHE=/opt/hostedtoolcache` and, on
-  a flutter host, `JAVA_HOME` / `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `PATH`.
-  Those variables live in `/etc/profile.d` as well, which the systemd runner
-  service never reads. `daemon-reload` does not restart a running service;
-  restart the runner to apply the drop-in.
+  a flutter host, `JAVA_HOME` / `ANDROID_HOME` / `ANDROID_SDK_ROOT`. Job PATH is
+  taken from `/opt/actions-runner/.path` (`runsvc.sh` overrides systemd
+  `Environment=PATH`), so `--apply` prepends the Flutter/Android toolchain
+  dirs there without duplicating them. `daemon-reload` does not restart a
+  running service; restart the runner to apply the drop-in.
 
 An active `Runner.Worker` turns the visit into a report-only run.
 

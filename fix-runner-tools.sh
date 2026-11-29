@@ -306,16 +306,65 @@ report_host_drift() {
   fi
 }
 
+# Prepend missing colon-separated entries to the runner .path file.
+# runsvc.sh does `export PATH=$(cat .path)`, which overrides systemd PATH.
+prepend_runner_path_entries() {
+  local path_file="$1"
+  shift
+  local owner="${FIX_CACHE_OWNER:-${RUNNER_USER:-runner}}"
+  local current="" entry tmp new prefix already m
+  local -a missing=()
+  [[ -n "$path_file" ]] || return 0
+  if [[ -f "$path_file" ]]; then
+    current="$(tr -d '\n\r' <"$path_file")"
+  fi
+  for entry in "$@"; do
+    [[ -n "$entry" ]] || continue
+    already=0
+    case ":${current}:" in
+      *":${entry}:"*) already=1 ;;
+    esac
+    if [[ "$already" == 0 && ${#missing[@]} -gt 0 ]]; then
+      for m in "${missing[@]}"; do
+        [[ "$m" == "$entry" ]] && already=1
+      done
+    fi
+    [[ "$already" == 0 ]] || continue
+    missing+=("$entry")
+  done
+  ((${#missing[@]} > 0)) || return 0
+  prefix="$(IFS=:; printf '%s' "${missing[*]}")"
+  if [[ -n "$current" ]]; then
+    new="${prefix}:${current}"
+  else
+    new="$prefix"
+  fi
+  install -d -m 0755 "$(dirname -- "$path_file")"
+  tmp="$(mktemp "${path_file}.XXXXXX")"
+  printf '%s\n' "$new" >"$tmp"
+  if [[ -f "$path_file" ]]; then
+    chmod --reference="$path_file" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+  else
+    chmod 0644 "$tmp"
+  fi
+  mv -f "$tmp" "$path_file"
+  chown "$owner:$owner" "$path_file" 2>/dev/null || true
+  printf 'updated %s with toolchain PATH entries\n' "$path_file"
+}
+
 # Write the runner systemd drop-in: RUNNER_TOOL_CACHE, and on a flutter
-# host also JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT / PATH. systemd
-# does not read /etc/profile.d. Tests may override paths via FIX_*.
+# host also JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT. Job PATH comes from
+# .path (runsvc.sh), not from systemd. Tests may override paths via FIX_*.
 write_runner_env_dropin() {
   local service="${1:-}"
   local systemd_root="${FIX_SYSTEMD_ROOT:-/etc/systemd/system}"
   local cache_dir="${FIX_TOOL_CACHE:-/opt/hostedtoolcache}"
   local flutter_dir="${FIX_FLUTTER_ROOT:-/opt/flutter}"
   local sdk_dir="${FIX_ANDROID_SDK_ROOT:-/opt/android-sdk}"
-  local java_home="${FIX_JAVA_HOME:-}" conf extra_path=""
+  local path_file="${FIX_RUNNER_PATH:-/opt/actions-runner/.path}"
+  local cache_owner="${FIX_CACHE_OWNER:-${RUNNER_USER:-runner}}"
+  local java_home="${FIX_JAVA_HOME:-}" conf
+  local -a path_entries=()
   [[ -n "$service" ]] || service="$(cat /opt/actions-runner/.service 2>/dev/null || true)"
   [[ -n "$service" ]] || return 0
   if [[ -z "$java_home" ]]; then
@@ -326,16 +375,19 @@ write_runner_env_dropin() {
     fi
   fi
   if [[ -d "$flutter_dir" ]]; then
-    extra_path+="${flutter_dir}/bin:"
+    path_entries+=("${flutter_dir}/bin")
   fi
   if [[ -d "$sdk_dir" ]]; then
-    extra_path+="${sdk_dir}/cmdline-tools/latest/bin:${sdk_dir}/platform-tools:"
+    path_entries+=("${sdk_dir}/cmdline-tools/latest/bin" "${sdk_dir}/platform-tools")
   fi
   if [[ "${APPLY:-0}" != 1 ]]; then
     printf 'dry-run: would write runner env drop-in for %s\n' "$service"
+    if ((${#path_entries[@]} > 0)); then
+      printf 'dry-run: would prepend toolchain dirs to %s\n' "$path_file"
+    fi
     return 0
   fi
-  install -d -o runner -g runner -m 0755 "$cache_dir" 2>/dev/null \
+  install -d -o "$cache_owner" -g "$cache_owner" -m 0755 "$cache_dir" 2>/dev/null \
     || install -d -m 0755 "$cache_dir"
   install -d -m 0755 "${systemd_root}/${service}.d"
   conf="${systemd_root}/${service}.d/tool-cache.conf"
@@ -349,10 +401,10 @@ write_runner_env_dropin() {
       printf 'Environment=ANDROID_HOME=%s\n' "$sdk_dir"
       printf 'Environment=ANDROID_SDK_ROOT=%s\n' "$sdk_dir"
     fi
-    if [[ -n "$extra_path" ]]; then
-      printf 'Environment=PATH=%s/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n' "$extra_path"
-    fi
   } >"$conf"
+  if ((${#path_entries[@]} > 0)); then
+    prepend_runner_path_entries "$path_file" "${path_entries[@]}"
+  fi
   if [[ -z "${FIX_SYSTEMD_ROOT:-}" ]]; then
     systemctl daemon-reload
   fi

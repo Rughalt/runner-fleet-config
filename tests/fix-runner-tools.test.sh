@@ -199,12 +199,17 @@ echo "== runner env drop-in =="
 
 SYSROOT="$WORK/systemd"
 CACHE_DIR="$WORK/dry-hostedtoolcache"
+PATH_FILE="$WORK/actions-runner/.path"
 export FIX_SYSTEMD_ROOT="$SYSROOT"
 export FIX_TOOL_CACHE="$CACHE_DIR"
 export FIX_FLUTTER_ROOT="$WORK/opt-flutter"
 export FIX_ANDROID_SDK_ROOT="$WORK/opt-android-sdk"
 export FIX_JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
-mkdir -p "$FIX_FLUTTER_ROOT/bin" "$FIX_ANDROID_SDK_ROOT/cmdline-tools/latest/bin"
+export FIX_RUNNER_PATH="$PATH_FILE"
+mkdir -p "$FIX_FLUTTER_ROOT/bin" "$FIX_ANDROID_SDK_ROOT/cmdline-tools/latest/bin" \
+  "$(dirname -- "$PATH_FILE")"
+printf '%s\n' '/usr/local/bin:/usr/bin:/bin' >"$PATH_FILE"
+ORIGINAL_PATH="$(cat "$PATH_FILE")"
 SERVICE="actions.runner.Dragonshorn-Studios.selee-trotter-01.service"
 
 APPLY=0
@@ -213,6 +218,7 @@ check "dry-run reports the drop-in" grep -q 'dry-run: would write runner env dro
 check "dry-run does not create hostedtoolcache" test ! -e "$CACHE_DIR"
 check "dry-run does not write the drop-in file" \
   test ! -e "$SYSROOT/${SERVICE}.d/tool-cache.conf"
+check "dry-run does not rewrite .path" test "$(cat "$PATH_FILE")" = "$ORIGINAL_PATH"
 
 APPLY=1
 DROPIN_OUT="$(write_runner_env_dropin "$SERVICE")"
@@ -223,7 +229,15 @@ check "drop-in sets RUNNER_TOOL_CACHE" grep -q "RUNNER_TOOL_CACHE=$CACHE_DIR" "$
 check "drop-in sets JAVA_HOME" grep -q 'JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64' "$CONF"
 check "drop-in sets ANDROID_HOME" grep -q "ANDROID_HOME=$FIX_ANDROID_SDK_ROOT" "$CONF"
 check "drop-in sets ANDROID_SDK_ROOT" grep -q "ANDROID_SDK_ROOT=$FIX_ANDROID_SDK_ROOT" "$CONF"
-check "drop-in puts Flutter on PATH" grep -q "$FIX_FLUTTER_ROOT/bin" "$CONF"
+check "drop-in does not set Environment=PATH" \
+  bash -c '! grep -q Environment=PATH= "$1"' _ "$CONF"
+check ".path contains Flutter bin" grep -q "$FIX_FLUTTER_ROOT/bin" "$PATH_FILE"
+check ".path contains sdkmanager bin" grep -q "$FIX_ANDROID_SDK_ROOT/cmdline-tools/latest/bin" "$PATH_FILE"
+check ".path contains platform-tools" grep -q "$FIX_ANDROID_SDK_ROOT/platform-tools" "$PATH_FILE"
+check ".path keeps the original entries" grep -q '/usr/local/bin:/usr/bin:/bin' "$PATH_FILE"
+FIRST_PATH="$(cat "$PATH_FILE")"
+write_runner_env_dropin "$SERVICE" >/dev/null
+check "a second apply does not duplicate .path entries" test "$(cat "$PATH_FILE")" = "$FIRST_PATH"
 check "apply prints a restart hint" grep -q 'restart the runner to apply' <<<"$DROPIN_OUT"
 check "provisioners use the shared drop-in helper" \
   grep -q 'write_apply_runner_env_script' "$SCRIPT_DIR/provision-seele-runners.sh"
