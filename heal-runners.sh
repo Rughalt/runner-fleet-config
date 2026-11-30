@@ -340,7 +340,7 @@ probe_vm_provider() { # $1=vm -> prints github|forgejo|container based on instal
 # a remote registration carries its name, when it is running runner software,
 # or when it carries any other user.seele.* marker (partial/legacy provisioning).
 classify_unmarked_vm() { # $1=vm -> prints github|forgejo or nothing
-  local vm="$1" provider state rc
+  local vm="$1" provider state rc log
   provider="$(remote_name_provider "$vm")"
   [[ -z "$provider" ]] || { printf '%s\n' "$provider"; return; }
   state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1)"
@@ -355,8 +355,13 @@ classify_unmarked_vm() { # $1=vm -> prints github|forgejo or nothing
       ((rc == 2)) || warn "Could not start '$vm' to inspect it for runner software."
       return
     fi
-  elif ! incus exec "$vm" -- true >/dev/null 2>&1; then
+  elif ! incus_agent_ping "$vm"; then
     note "Unmarked running VM '$vm' has no reachable Incus agent; cannot inspect or heal it."
+    log="$(incus_console_show_log "$vm")"
+    if console_log_shows_initramfs_fsck "$log"; then
+      warn "$vm looks stuck in initramfs fsck."
+      print_initramfs_fsck_repair "$vm"
+    fi
     return
   fi
   provider="$(probe_vm_provider "$vm")"
@@ -544,18 +549,60 @@ diagnose_vm_boot() {
     && printf '    kernel OOM events present in dmesg — QEMU may have been killed; check RAM/swap.\n' >&2
 }
 
+# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
+incus_console_show_log() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus console --show-log "$1" 2>/dev/null || true
+  else
+    timeout 15 incus console --show-log "$1" 2>/dev/null || true
+  fi
+}
+
+incus_agent_ping() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus exec "$1" -- true >/dev/null 2>&1
+  else
+    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
+  fi
+}
+
+console_log_shows_initramfs_fsck() {
+  local log="$1"
+  grep -qE 'RUN fsck MANUALLY|\(initramfs\)' <<<"$log"
+}
+
+print_initramfs_fsck_repair() {
+  local vm="$1"
+  printf '    offline fsck (review, then apply; force-stops the stuck VM): sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm %s\n' "$vm" >&2
+}
+
 wait_for_agent() {
-  local vm="$1" tries=90 state
-  until incus exec "$vm" -- true >/dev/null 2>&1; do
+  local vm="$1" tries=90 state log="" iter=0
+  until incus_agent_ping "$vm"; do
     state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1)"
     if [[ "$state" != RUNNING ]]; then
       warn "$vm stopped while waiting for its Incus agent (state: ${state:-unknown})."
       diagnose_vm_boot "$vm"
       return 1
     fi
-    ((tries-=1))
+    iter=$((iter + 1))
+    if ((iter % 5 == 0)); then
+      log="$(incus_console_show_log "$vm")"
+      if grep -q 'RUN fsck MANUALLY' <<<"$log"; then
+        warn "$vm is RUNNING but stuck in initramfs fsck (agent never came up)."
+        print_initramfs_fsck_repair "$vm"
+        return 1
+      fi
+    fi
+    tries=$((tries - 1))
     if ((tries <= 0)); then
-      warn "$vm agent did not become available within 180 seconds; inspect boot with 'incus console $vm --show-log'."
+      [[ -n "$log" ]] || log="$(incus_console_show_log "$vm")"
+      if console_log_shows_initramfs_fsck "$log"; then
+        warn "$vm is RUNNING but stuck in initramfs fsck after 180 seconds (agent never came up)."
+        print_initramfs_fsck_repair "$vm"
+      else
+        warn "$vm agent did not become available within 180 seconds; inspect boot with 'incus console $vm --show-log'."
+      fi
       return 1
     fi
     sleep 2

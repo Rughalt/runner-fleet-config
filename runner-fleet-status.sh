@@ -11,6 +11,7 @@ readonly HOST_WARN_PERCENT=85
 readonly HOST_CRITICAL_PERCENT=95
 readonly DISK_WARN_PERCENT=80
 readonly DISK_CRITICAL_PERCENT=90
+readonly INITRAMFS_AGENT_GRACE_SECONDS=180
 
 usage() {
   cat <<'EOF'
@@ -261,6 +262,57 @@ owned_runner_vms() {
   done
 }
 
+# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
+incus_console_show_log() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus console --show-log "$1" 2>/dev/null || true
+  else
+    timeout 15 incus console --show-log "$1" 2>/dev/null || true
+  fi
+}
+
+incus_agent_ping() {
+  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
+    incus exec "$1" -- true >/dev/null 2>&1
+  else
+    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
+  fi
+}
+
+console_log_shows_initramfs_fsck() {
+  local log="$1"
+  grep -qE 'RUN fsck MANUALLY|\(initramfs\)' <<<"$log"
+}
+
+rescue_fsck_repair_cmd() {
+  printf 'sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm %s' "$1"
+}
+
+vm_seconds_since_last_used() {
+  local vm="$1" ts epoch now
+  ts="$(incus list "$vm" --format json 2>/dev/null | jq -r '.[0].last_used_at // empty' 2>/dev/null || true)"
+  [[ -n "$ts" && "$ts" != null && "$ts" != "0001-01-01T00:00:00Z" ]] || return 1
+  epoch="$(date -d "$ts" +%s 2>/dev/null || true)"
+  [[ "$epoch" =~ ^[0-9]+$ ]] || return 1
+  now="$(date +%s)"
+  printf '%s\n' "$((now - epoch))"
+}
+
+# RUNNING + agent unreachable + console markers. Immediate for "RUN fsck
+# MANUALLY"; a bare (initramfs) waits N minutes after last_used.
+vm_is_stuck_in_initramfs_fsck() {
+  local vm="$1" log age
+  log="$(incus_console_show_log "$vm")"
+  grep -q 'RUN fsck MANUALLY' <<<"$log" && return 0
+  console_log_shows_initramfs_fsck "$log" || return 1
+  age="$(vm_seconds_since_last_used "$vm" || true)"
+  if [[ "$age" =~ ^[0-9]+$ ]]; then
+    ((age >= INITRAMFS_AGENT_GRACE_SECONDS))
+  else
+    return 0
+  fi
+}
+
 print_runner_vms() {
   command -v incus >/dev/null 2>&1 || { printf '\n🐗 INCUS RUNNERS: Incus not installed\n'; return; }
   local found=0 record vm role provider state service cpu_limit mem_limit uptime load health
@@ -279,6 +331,18 @@ print_runner_vms() {
       if [[ "$state" != RUNNING ]]; then
         rows+=("$vm\t$provider\t${state:-?}\t-\tNOT_RUNNING\t${cpu_limit:-?}CPU/${mem_limit:-?}\t-\t-\t-\t-\t-\t-")
         WARNINGS+=("🔴 $vm is ${state:-unknown}")
+        continue
+      fi
+      if ! incus_agent_ping "$vm"; then
+        if vm_is_stuck_in_initramfs_fsck "$vm"; then
+          health=INITRAMFS_FSCK
+          WARNINGS+=("🔴 $vm is RUNNING but stuck in initramfs fsck")
+          WARNINGS+=("🔴 $vm repair: $(rescue_fsck_repair_cmd "$vm")")
+        else
+          health=AGENT_DOWN
+          WARNINGS+=("🟠 $vm is RUNNING but its Incus agent is not reachable")
+        fi
+        rows+=("$vm\t$provider\t$state/agent-down\t-\t$health\t${cpu_limit:-?}CPU/${mem_limit:-?}\t-\t-\t-\t-\t-\t-")
         continue
       fi
       service="$(service_state_vm "$vm" "$role")"
@@ -365,6 +429,10 @@ print_disk_limits() {
     state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1)"
     if [[ "$state" != RUNNING ]]; then
       rows+=("$vm\t$provider\t${state:-?}")
+      continue
+    fi
+    if ! incus_agent_ping "$vm"; then
+      rows+=("$vm\t$provider\tagent-down")
       continue
     fi
     flags="$(disk_limits_flags_vm "$vm")"
