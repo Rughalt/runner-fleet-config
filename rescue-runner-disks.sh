@@ -865,23 +865,6 @@ rescue_fsck_repair_cmd() {
   printf 'sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm %s' "$1"
 }
 
-# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
-incus_console_show_log() {
-  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
-    incus console --show-log "$1" 2>/dev/null || true
-  else
-    timeout 15 incus console --show-log "$1" 2>/dev/null || true
-  fi
-}
-
-incus_agent_ping() {
-  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
-    incus exec "$1" -- true >/dev/null 2>&1
-  else
-    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
-  fi
-}
-
 vm_console_log() {
   incus_console_show_log "$1"
 }
@@ -1286,12 +1269,10 @@ start_vm_after_rescue() {
   rescue_log "Starting $vm after rescue."
   incus start "$vm" || die "incus start failed for '$vm' after rescue."
   LEFT_STOPPED_HINT=""
-  local tries=90
-  until incus_agent_ping "$vm"; do
-    tries=$((tries - 1))
-    ((tries > 0)) || die "'$vm' started but its Incus agent did not become ready."
-    sleep 2
-  done
+  # Do not suggest running rescue --fsck-only again: we just did that.
+  if ! INCUS_AGENT_WAIT_SUGGEST_RESCUE=0 wait_for_incus_agent "$vm"; then
+    die "'$vm' started but its Incus agent did not become ready."
+  fi
   service="$(vm_runner_service "$vm")"
   if [[ -n "$service" ]]; then
     incus exec "$vm" -- systemctl start "$service" >/dev/null 2>&1 || true
@@ -1406,6 +1387,7 @@ rescue_all_owned() {
     )
     rc=$?
     set -e
+    ((rc == 130 || rc == 143)) && exit "$rc"
     if ((rc == 0)); then
       :
     else

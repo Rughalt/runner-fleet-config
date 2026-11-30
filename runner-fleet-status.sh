@@ -13,6 +13,10 @@ readonly DISK_WARN_PERCENT=80
 readonly DISK_CRITICAL_PERCENT=90
 readonly INITRAMFS_AGENT_GRACE_SECONDS=180
 
+# Bounded incus exec/console probes (timeout -k, no TTY, interruptible).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/incus-bounded.sh"
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -260,23 +264,6 @@ owned_runner_vms() {
       runner-v1|github-runner-v1|forgejo-runner-v1) printf '%s\t%s\n' "$vm" "$role" ;;
     esac
   done
-}
-
-# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
-incus_console_show_log() {
-  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
-    incus console --show-log "$1" 2>/dev/null || true
-  else
-    timeout 15 incus console --show-log "$1" 2>/dev/null || true
-  fi
-}
-
-incus_agent_ping() {
-  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
-    incus exec "$1" -- true >/dev/null 2>&1
-  else
-    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
-  fi
 }
 
 console_log_shows_initramfs_fsck() {

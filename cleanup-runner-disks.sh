@@ -34,6 +34,10 @@ log()  { printf '\n🧹 [%s] %s\n' "$(date '+%F %T')" "$*"; }
 warn() { printf '\n⚠️  WARNING: %s\n' "$*" >&2; }
 die()  { printf '\n❌ ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Bounded incus exec/console probes (timeout -k, no TTY, interruptible).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/incus-bounded.sh"
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -1045,6 +1049,10 @@ analyze_vm() {
     warn "Cannot analyse '$vm': state is ${state:-unknown}. Start it with: sudo ./restart-runners.sh --vm $vm"
     return
   fi
+  if ! incus_agent_ping "$vm"; then
+    warn "Cannot analyse '$vm': Incus agent is not reachable. If it is stuck in initramfs fsck, use: sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm $vm"
+    return
+  fi
   provider="$(owned_vm_role "$vm")"
   mapfile -t paths < <(vm_runner_paths "$vm")
   work_dir="${paths[0]:-}"
@@ -1147,6 +1155,10 @@ cleanup_vm() {
   state="$(vm_state "$vm")"
   if [[ "$state" != RUNNING ]]; then
     warn "Skipping '$vm': state is ${state:-unknown}; cleanup never starts stopped/error VMs. Use: sudo ./rescue-runner-disks.sh --vm $vm"
+    return
+  fi
+  if ! incus_agent_ping "$vm"; then
+    warn "Skipping '$vm': Incus agent is not reachable (RUNNING but no agent). If it is stuck in initramfs fsck, use: sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm $vm"
     return
   fi
   before_pct="$(vm_root_percent "$vm" || true)"

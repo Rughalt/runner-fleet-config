@@ -549,22 +549,9 @@ diagnose_vm_boot() {
     && printf '    kernel OOM events present in dmesg — QEMU may have been killed; check RAM/swap.\n' >&2
 }
 
-# timeout(1) cannot invoke a shell-function mock of incus (tests override it).
-incus_console_show_log() {
-  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
-    incus console --show-log "$1" 2>/dev/null || true
-  else
-    timeout 15 incus console --show-log "$1" 2>/dev/null || true
-  fi
-}
-
-incus_agent_ping() {
-  if [[ "$(type -t incus)" == function ]] || ! command -v timeout >/dev/null 2>&1; then
-    incus exec "$1" -- true >/dev/null 2>&1
-  else
-    timeout 15 incus exec "$1" -- true >/dev/null 2>&1
-  fi
-}
+# Bounded incus exec/console probes (timeout -k, no TTY, interruptible).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/incus-bounded.sh"
 
 console_log_shows_initramfs_fsck() {
   local log="$1"
@@ -577,36 +564,7 @@ print_initramfs_fsck_repair() {
 }
 
 wait_for_agent() {
-  local vm="$1" tries=90 state log="" iter=0
-  until incus_agent_ping "$vm"; do
-    state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1)"
-    if [[ "$state" != RUNNING ]]; then
-      warn "$vm stopped while waiting for its Incus agent (state: ${state:-unknown})."
-      diagnose_vm_boot "$vm"
-      return 1
-    fi
-    iter=$((iter + 1))
-    if ((iter % 5 == 0)); then
-      log="$(incus_console_show_log "$vm")"
-      if grep -q 'RUN fsck MANUALLY' <<<"$log"; then
-        warn "$vm is RUNNING but stuck in initramfs fsck (agent never came up)."
-        print_initramfs_fsck_repair "$vm"
-        return 1
-      fi
-    fi
-    tries=$((tries - 1))
-    if ((tries <= 0)); then
-      [[ -n "$log" ]] || log="$(incus_console_show_log "$vm")"
-      if console_log_shows_initramfs_fsck "$log"; then
-        warn "$vm is RUNNING but stuck in initramfs fsck after 180 seconds (agent never came up)."
-        print_initramfs_fsck_repair "$vm"
-      else
-        warn "$vm agent did not become available within 180 seconds; inspect boot with 'incus console $vm --show-log'."
-      fi
-      return 1
-    fi
-    sleep 2
-  done
+  wait_for_incus_agent "$1"
 }
 
 ensure_vm_running() {
