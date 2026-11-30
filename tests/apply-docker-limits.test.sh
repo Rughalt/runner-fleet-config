@@ -405,5 +405,43 @@ else
 fi
 
 echo
+echo "== apply visits every owned runner VM =="
+
+APPLIED="$WORK/applied-vms"
+: >"$APPLIED"
+incus() {
+  # incus exec/file push inherit the caller's stdin. A `while read` loop over
+  # VM names is drained after the first guest if these commands consume it.
+  case "$1" in
+    exec|file) cat >/dev/null ;;
+  esac
+  case "$*" in
+    "admin waitready --timeout=60") return 0 ;;
+    "list --format csv -c n") printf 'selee-trotter-01\nselee-trotter-02\n' ;;
+    "info selee-trotter-01"|"info selee-trotter-02") return 0 ;;
+    "config get selee-trotter-01 user.seele.role"|"config get selee-trotter-02 user.seele.role")
+      printf 'github-runner-v1\n'
+      ;;
+    "list selee-trotter-01 --format csv -c s"|"list selee-trotter-02 --format csv -c s")
+      printf 'RUNNING\n'
+      ;;
+    *)
+      if [[ "$1" == exec && "$*" == *"bash /root/apply-docker-limits"* ]]; then
+        printf '%s\n' "$2" >>"$APPLIED"
+      fi
+      return 0
+      ;;
+  esac
+}
+
+DRY_RUN=0
+# Sourced helpers read this global (shellcheck cannot see that from here).
+# shellcheck disable=SC2034
+INSTALL_DAILY_CLEANUP=0
+apply_to_all_incus >/dev/null
+check_eq "apply --incus runs the guest installer on both owned VMs" \
+  $'selee-trotter-01\nselee-trotter-02' "$(sort -u "$APPLIED")"
+
+echo
 printf 'passed: %s   failed: %s\n' "$PASSED" "$FAILED"
 ((FAILED == 0))
