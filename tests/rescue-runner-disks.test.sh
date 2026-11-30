@@ -708,6 +708,36 @@ rescue_vm() {
 ALL_OUT="$(rescue_all_owned 2>&1)" && ALL_RC=0 || ALL_RC=$?
 check_eq "all-VM mode exits non-zero when any VM fails" "1" "$ALL_RC"
 check "all-VM mode reports the failed VM" grep -q "Rescue of 'fail-vm' failed" <<<"$ALL_OUT"
+
+ALL_INT_RC=0
+ALL_INT_OUT="$(
+  discover_owned_runner_vms() { printf 'a-vm\nb-vm\n'; }
+  rescue_vm() {
+    printf 'rescued %s\n' "$1"
+    if [[ "$1" == a-vm ]]; then
+      exit 130
+    fi
+  }
+  rescue_all_owned
+)" || ALL_INT_RC=$?
+check_eq "all-VM SIGINT exits 130 instead of continuing" "130" "$ALL_INT_RC"
+check "all-VM SIGINT ran the current VM" grep -q 'rescued a-vm' <<<"$ALL_INT_OUT"
+check_not "all-VM SIGINT does not start the next VM" grep -q 'rescued b-vm' <<<"$ALL_INT_OUT"
+
+ALL_TERM_RC=0
+ALL_TERM_OUT="$(
+  discover_owned_runner_vms() { printf 'a-vm\nb-vm\n'; }
+  rescue_vm() {
+    printf 'rescued %s\n' "$1"
+    if [[ "$1" == a-vm ]]; then
+      exit 143
+    fi
+  }
+  rescue_all_owned
+)" || ALL_TERM_RC=$?
+check_eq "all-VM SIGTERM exits 143 instead of continuing" "143" "$ALL_TERM_RC"
+check_not "all-VM SIGTERM does not start the next VM" grep -q 'rescued b-vm' <<<"$ALL_TERM_OUT"
+
 eval "$_real_rescue_vm"
 eval "$_real_discover"
 
@@ -1445,8 +1475,10 @@ check "bounded helper reads the guest console log" \
   grep -q 'console --show-log' "$SCRIPT_DIR/incus-bounded.sh"
 check "bounded helper uses timeout -k" \
   grep -q 'timeout -k' "$SCRIPT_DIR/incus-bounded.sh"
-check "bounded helper force-noninteractive exec" \
-  grep -q -- '-T --mode=non-interactive' "$SCRIPT_DIR/incus-bounded.sh"
+check "bounded helper uses -T for exec" \
+  grep -qE 'exec -T "' "$SCRIPT_DIR/incus-bounded.sh"
+check_not "bounded helper does not pass -T together with --mode" \
+  grep -E 'exec -T.*--mode=|--mode=.*-T' "$SCRIPT_DIR/incus-bounded.sh"
 check "bounded helper stdin is /dev/null" \
   grep -q '</dev/null' "$SCRIPT_DIR/incus-bounded.sh"
 check "bounded helper keeps the function-mock path" \
@@ -1463,6 +1495,17 @@ check "rescue --start waits with wait_for_incus_agent" \
   grep -q 'wait_for_incus_agent' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "restart wait_for_agent uses wait_for_incus_agent" \
   grep -q 'wait_for_incus_agent' "$SCRIPT_DIR/restart-runners.sh"
+check "heal wait_for_agent uses wait_for_incus_agent" \
+  grep -q 'wait_for_incus_agent' "$SCRIPT_DIR/heal-runners.sh"
+check_not "heal wait_for_agent does not also call diagnose_vm_boot" \
+  bash -c 'awk "/^wait_for_agent\\(\\)/,/^}/" "$1" | grep -q diagnose_vm_boot' \
+    _ "$SCRIPT_DIR/heal-runners.sh"
+check "bounded helper kills the timeout process group" \
+  grep -q 'kill -TERM -- -"$pid"' "$SCRIPT_DIR/incus-bounded.sh"
+check "rescue --start disables the fsck-only hint" \
+  grep -q 'INCUS_AGENT_WAIT_SUGGEST_RESCUE=0' "$SCRIPT_DIR/rescue-runner-disks.sh"
+check "all-VM rescue exits on SIGINT/SIGTERM instead of continuing" \
+  grep -qE 'rc == 130 \|\| rc == 143' "$SCRIPT_DIR/rescue-runner-disks.sh"
 check "agent wait has an overall wall-clock deadline" \
   grep -q 'INCUS_AGENT_WAIT_SECONDS' "$SCRIPT_DIR/incus-bounded.sh"
 check "agent wait reads the console every 5th iteration" \
@@ -1488,9 +1531,21 @@ INCUS_HANG_LOG="$WORK/hang.incus.log"
 cat >"$HANG_BIN/incus" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$INCUS_HANG_LOG"
+# Mirror incus: -T / -t cannot be combined with --mode.
+tflag=0 modeflag=0
+for arg in "\$@"; do
+  case "\$arg" in
+    -T|-t) tflag=1 ;;
+    --mode|--mode=*) modeflag=1 ;;
+  esac
+done
+if ((tflag && modeflag)); then
+  printf "You can't pass -t or -T at the same time as --mode\n" >&2
+  exit 1
+fi
 case "\$*" in
   exec\ *\ --\ true)
-    trap '' TERM
+    trap '' TERM INT
     sleep 600 &
     printf '%s\n' "\$!" >"$CHILD_PID_FILE"
     while :; do sleep 60; done
@@ -1508,12 +1563,20 @@ case "\$*" in
   stop\ *\ --force)
     printf 'stop-force %s\n' "\$*" >>"$INCUS_HANG_LOG"
     ;;
+  info\ *\ --show-log)
+    printf 'qemu: machine stopped\n'
+    ;;
   *)
     exit 0
     ;;
 esac
 EOF
 chmod +x "$HANG_BIN/incus"
+
+BOTH_RC=0
+"$HANG_BIN/incus" exec -T --mode=non-interactive both-vm -- true >/dev/null 2>&1 || BOTH_RC=$?
+check_eq "PATH fake incus rejects -T together with --mode" "1" "$BOTH_RC"
+: >"$INCUS_HANG_LOG"
 
 HANG_START="$(date +%s)"
 HANG_RC=0
@@ -1540,8 +1603,47 @@ if [[ -s "$CHILD_PID_FILE" ]] && kill -0 "$(cat "$CHILD_PID_FILE")" 2>/dev/null;
 else
   pass "hanging incus exec child was killed"
 fi
-check "hanging ping used non-interactive exec flags" \
-  grep -q -- '-T --mode=non-interactive' "$INCUS_HANG_LOG"
+check "hanging ping used -T" grep -qE '(^| )-T( |$)' "$INCUS_HANG_LOG"
+check_not "hanging ping did not pass --mode with -T" \
+  grep -E -- '--mode=' "$INCUS_HANG_LOG"
+
+HEALTH_BIN="$WORK/health-bin"
+mkdir -p "$HEALTH_BIN"
+HEALTH_LOG="$WORK/health.incus.log"
+: >"$HEALTH_LOG"
+cat >"$HEALTH_BIN/incus" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$HEALTH_LOG"
+tflag=0 modeflag=0
+for arg in "\$@"; do
+  case "\$arg" in
+    -T|-t) tflag=1 ;;
+    --mode|--mode=*) modeflag=1 ;;
+  esac
+done
+if ((tflag && modeflag)); then
+  printf "You can't pass -t or -T at the same time as --mode\n" >&2
+  exit 1
+fi
+case "\$*" in
+  exec\ -T\ healthy-vm\ --\ true) exit 0 ;;
+  exec\ *\ --\ true) exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$HEALTH_BIN/incus"
+HEALTH_RC=0
+PATH="$HEALTH_BIN:$PATH" bash -c '
+  set -Eeuo pipefail
+  unset -f incus 2>/dev/null || true
+  # shellcheck source=/dev/null
+  source "$1"
+  incus_agent_ping healthy-vm
+' _ "$SCRIPT_DIR/incus-bounded.sh" >/dev/null 2>&1 || HEALTH_RC=$?
+check_eq "PATH incus ping of a healthy VM succeeds" "0" "$HEALTH_RC"
+check "healthy PATH ping used -T" grep -qE '(^| )exec -T ' "$HEALTH_LOG"
+check_not "healthy PATH ping did not pass --mode with -T" \
+  grep -E -- '--mode=' "$HEALTH_LOG"
 
 : >"$INCUS_HANG_LOG"
 STUCK_HANG_RC=0
@@ -1628,7 +1730,7 @@ check "rescue --start wait reports VM state" \
   grep -q 'VM state: RUNNING' <<<"$START_WAIT_OUT"
 check "rescue --start wait prints console lines" \
   grep -q 'post-fsck console' <<<"$START_WAIT_OUT"
-check "rescue --start wait prints the next command" \
+check_not "rescue --start does not suggest running rescue --fsck-only again" \
   grep -q -- '--apply --fsck-only --start --vm wait-vm' <<<"$START_WAIT_OUT"
 check "rescue --start wait names the agent failure" \
   grep -q 'Incus agent did not become ready' <<<"$START_WAIT_OUT"
@@ -1650,58 +1752,135 @@ RESTART_WAIT_OUT="$(
       wait_for_incus_agent restart-vm
     ' _ "$SCRIPT_DIR" 2>&1
 )" || true
-check "restart wait loop reports the next command instead of hanging" \
+check "restart wait loop reports instead of hanging" \
+  grep -q 'agent did not become available' <<<"$RESTART_WAIT_OUT"
+check_not "restart wait does not suggest rescue when the console is not initramfs fsck" \
   grep -q -- '--apply --fsck-only --start --vm restart-vm' <<<"$RESTART_WAIT_OUT"
 
-if command -v python3 >/dev/null 2>&1; then
-  SIG_HELPER="$WORK/probe-int.sh"
-  SIG_LOG="$WORK/probe-int.log"
-  SIG_PIDFILE="$WORK/probe-int.pid"
-  cat >"$SIG_HELPER" <<EOF
+STOPPED_WAIT_OUT="$(
+  INCUS_AGENT_WAIT_SECONDS=1 \
+    bash -c '
+      set -Eeuo pipefail
+      # shellcheck source=/dev/null
+      source "$1/incus-bounded.sh"
+      incus() {
+        case "$*" in
+          exec*) return 1 ;;
+          list*) printf "STOPPED\n" ;;
+          info*) printf "qemu: machine stopped\n" ;;
+          console*) printf "booting\n" ;;
+          *) return 0 ;;
+        esac
+      }
+      wait_for_incus_agent stopped-vm
+    ' _ "$SCRIPT_DIR" 2>&1
+)" || true
+check "stopped-VM wait prints incus info --show-log" \
+  grep -q 'qemu: machine stopped' <<<"$STOPPED_WAIT_OUT"
+check_not "stopped-VM wait does not suggest rescue --fsck-only" \
+  grep -q -- '--apply --fsck-only --start --vm stopped-vm' <<<"$STOPPED_WAIT_OUT"
+
+run_probe_signal_e2e() {
+  local sig="$1"
+  local helper="$WORK/probe-${sig}.sh" log="$WORK/probe-${sig}.log"
+  local pidfile="$WORK/probe-${sig}.pid" childfile="$WORK/probe-${sig}.child"
+  local bin="$WORK/hang-bin-${sig}"
+  mkdir -p "$bin"
+  cat >"$bin/incus" <<EOF
+#!/usr/bin/env bash
+tflag=0 modeflag=0
+for arg in "\$@"; do
+  case "\$arg" in
+    -T|-t) tflag=1 ;;
+    --mode|--mode=*) modeflag=1 ;;
+  esac
+done
+if ((tflag && modeflag)); then
+  printf "You can't pass -t or -T at the same time as --mode\n" >&2
+  exit 1
+fi
+case "\$*" in
+  exec\ *\ --\ true)
+    trap '' TERM INT
+    sleep 600 &
+    printf '%s\n' "\$!" >"$childfile"
+    while :; do sleep 60; done
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  chmod +x "$bin/incus"
+  cat >"$helper" <<EOF
 #!/usr/bin/env bash
 set -Eeuo pipefail
-printf '%s\n' "\$\$" >"$SIG_PIDFILE"
+printf '%s\n' "\$\$" >"$pidfile"
 export INCUS_PROBE_SECONDS=30
 export INCUS_PROBE_KILL_AFTER=5
-export PATH="$HANG_BIN:\$PATH"
+export PATH="$bin:\$PATH"
 unset -f incus 2>/dev/null || true
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/incus-bounded.sh"
 incus_agent_ping hung-vm
-printf 'ping-returned\n' >>"$SIG_LOG"
+printf 'ping-returned\n' >>"$log"
 EOF
-  chmod +x "$SIG_HELPER"
-  : >"$SIG_LOG"
+  chmod +x "$helper"
+  : >"$log"
+  rm -f "$childfile" "$pidfile"
   python3 -c 'import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 os.setsid()
-os.execv("/bin/bash", ["bash", sys.argv[1]])' "$SIG_HELPER" >>"$SIG_LOG" 2>&1 &
+os.execv("/bin/bash", ["bash", sys.argv[1]])' "$helper" >>"$log" 2>&1 &
   for _ in $(seq 1 40); do
-    [[ -s "$SIG_PIDFILE" ]] && break
+    [[ -s "$pidfile" && -s "$childfile" ]] && break
     sleep 0.1
   done
-  leader="$(cat "$SIG_PIDFILE" 2>/dev/null || true)"
+  local leader child leftover
+  leader="$(cat "$pidfile" 2>/dev/null || true)"
+  child="$(cat "$childfile" 2>/dev/null || true)"
   if [[ -z "$leader" ]]; then
-    fail "SIGINT during probe: helper never started"
-  else
-    sleep 0.4
-    kill -s INT -- -"$leader" 2>/dev/null || kill -s INT "$leader" 2>/dev/null || true
-    for _ in $(seq 1 40); do
-      kill -0 "$leader" 2>/dev/null || break
-      sleep 0.1
-    done
-    if kill -0 "$leader" 2>/dev/null; then
-      kill -KILL -"$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true
-      fail "SIGINT during probe: helper still running"
-    else
-      pass "SIGINT during probe stops the run"
-    fi
-    check_not "SIGINT during probe does not let the ping return as agent-down" \
-      grep -q 'ping-returned' "$SIG_LOG"
+    fail "SIG${sig} during probe: helper never started"
+    return 0
   fi
+  sleep 0.2
+  kill -s "$sig" -- -"$leader" 2>/dev/null || kill -s "$sig" "$leader" 2>/dev/null || true
+  for _ in $(seq 1 40); do
+    kill -0 "$leader" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$leader" 2>/dev/null; then
+    kill -KILL -"$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true
+    if [[ -n "$child" ]]; then kill -KILL "$child" 2>/dev/null || true; fi
+    pkill -KILL -f "$bin/incus" 2>/dev/null || true
+    fail "SIG${sig} during probe: helper still running"
+    return 0
+  fi
+  pass "SIG${sig} during probe stops the run"
+  sleep 0.3
+  leftover=0
+  if [[ -n "$child" ]] && kill -0 "$child" 2>/dev/null; then
+    leftover=1
+  fi
+  if pgrep -f "$bin/incus" >/dev/null 2>&1; then
+    leftover=1
+  fi
+  if ((leftover)); then
+    if [[ -n "$child" ]]; then kill -KILL "$child" 2>/dev/null || true; fi
+    pkill -KILL -f "$bin/incus" 2>/dev/null || true
+    fail "SIG${sig} during probe left a descendant"
+  else
+    pass "SIG${sig} during probe left no descendants"
+  fi
+  check_not "SIG${sig} during probe does not let the ping return as agent-down" \
+    grep -q 'ping-returned' "$log"
+}
+
+if command -v python3 >/dev/null 2>&1; then
+  run_probe_signal_e2e INT
+  run_probe_signal_e2e TERM
 else
   pass "SIGINT during probe skipped (python3 not available)"
+  pass "SIGTERM during probe skipped (python3 not available)"
 fi
 
 echo

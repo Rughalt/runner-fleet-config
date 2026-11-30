@@ -564,12 +564,7 @@ print_initramfs_fsck_repair() {
 }
 
 wait_for_agent() {
-  local vm="$1"
-  if wait_for_incus_agent "$vm"; then
-    return 0
-  fi
-  diagnose_vm_boot "$vm"
-  return 1
+  wait_for_incus_agent "$1"
 }
 
 ensure_vm_running() {

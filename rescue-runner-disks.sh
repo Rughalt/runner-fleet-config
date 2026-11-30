@@ -1269,7 +1269,8 @@ start_vm_after_rescue() {
   rescue_log "Starting $vm after rescue."
   incus start "$vm" || die "incus start failed for '$vm' after rescue."
   LEFT_STOPPED_HINT=""
-  if ! wait_for_incus_agent "$vm"; then
+  # Do not suggest running rescue --fsck-only again: we just did that.
+  if ! INCUS_AGENT_WAIT_SUGGEST_RESCUE=0 wait_for_incus_agent "$vm"; then
     die "'$vm' started but its Incus agent did not become ready."
   fi
   service="$(vm_runner_service "$vm")"
@@ -1386,6 +1387,7 @@ rescue_all_owned() {
     )
     rc=$?
     set -e
+    ((rc == 130 || rc == 143)) && exit "$rc"
     if ((rc == 0)); then
       :
     else

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Bounded, non-interactive Incus probes. Sourced by fleet scripts.
 # timeout(1) cannot invoke a shell-function mock of incus (tests override it).
 #
@@ -7,7 +8,7 @@
 # shell is waiting on that timeout. These helpers:
 #   - skip timeout when `incus` is a function (the test mock path)
 #   - otherwise run `timeout -k` with stdin from /dev/null
-#   - force `incus exec -T --mode=non-interactive`
+#   - force non-interactive exec with -T (incus rejects combining that with --mode)
 #   - kill the in-flight probe on SIGINT/SIGTERM so the script can exit
 
 [[ -n "${_INCUS_BOUNDED_LOADED:-}" ]] && return 0
@@ -16,6 +17,8 @@ _INCUS_BOUNDED_LOADED=1
 # Defaults; override per-process with INCUS_PROBE_SECONDS,
 # INCUS_PROBE_KILL_AFTER, INCUS_AGENT_WAIT_SECONDS. Read at call time
 # so tests can shorten them after sourcing.
+# Set INCUS_AGENT_WAIT_SUGGEST_RESCUE=0 to suppress the fsck-only rescue
+# hint (rescue --start already ran e2fsck).
 
 _INCUS_PROBE_PIDS=()
 
@@ -32,19 +35,17 @@ incus_probe_forget() {
   _INCUS_PROBE_PIDS=("${keep[@]+"${keep[@]}"}")
 }
 
-# Kill timeout and the process group of its command (the incus child
-# and any grandchild holding a pty). Do not signal -$timeout_pid: timeout
-# stays in this shell's process group.
+# GNU timeout without --foreground puts itself in a new process group
+# (pgid = timeout's pid) that also contains the command and its
+# grandchildren. Signal that group so a TERM-ignoring incus child and
+# any pty-holding grandchild die together.
 incus_kill_probes() {
-  local pid child
+  local pid
   for pid in ${_INCUS_PROBE_PIDS[@]+"${_INCUS_PROBE_PIDS[@]}"}; do
     [[ -n "$pid" ]] || continue
-    child="$(ps -o pid= --ppid "$pid" 2>/dev/null | awk 'NR==1 {gsub(/ /,""); print}')"
-    if [[ -n "$child" ]]; then
-      kill -TERM -"$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
-      kill -KILL -"$child" 2>/dev/null || kill -KILL "$child" 2>/dev/null || true
-    fi
-    kill -TERM "$pid" 2>/dev/null || true
+    kill -TERM -- -"$pid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL -- -"$pid" 2>/dev/null || true
     kill -KILL "$pid" 2>/dev/null || true
   done
   _INCUS_PROBE_PIDS=()
@@ -99,14 +100,15 @@ incus_run_bounded() {
   return "$rc"
 }
 
-# Agent ping: `incus exec … -- true`. Real incus gets -T / non-interactive.
+# Agent ping: `incus exec … -- true`. Real incus gets -T only; passing
+# -T together with --mode is rejected (cmd/incus/exec.go).
 incus_agent_ping() {
   if incus_is_function_mock; then
     incus exec "$1" -- true >/dev/null 2>&1
     return
   fi
   incus_run_bounded "${INCUS_PROBE_SECONDS:-15}" \
-    exec -T --mode=non-interactive "$1" -- true >/dev/null 2>&1
+    exec -T "$1" -- true >/dev/null 2>&1
 }
 
 incus_console_show_log() {
@@ -117,26 +119,40 @@ incus_console_show_log() {
   incus_run_bounded "${INCUS_PROBE_SECONDS:-15}" console --show-log "$1" 2>/dev/null || true
 }
 
+incus_console_shows_initramfs_fsck() {
+  grep -qE 'RUN fsck MANUALLY|\(initramfs\)' <<<"$1"
+}
+
 incus_agent_wait_report() {
   local vm="$1" reason="$2"
-  local state log
+  local state log=""
   state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1 || true)"
   printf 'WARNING: %s\n' "$reason" >&2
   printf '    VM state: %s\n' "${state:-unknown}" >&2
   log="$(incus_console_show_log "$vm")"
-  if [[ -n "$log" ]]; then
+  if [[ "$state" != RUNNING ]]; then
+    incus info "$vm" --show-log 2>/dev/null | tail -n 20 | sed 's/^/    /' >&2 || true
+  elif [[ -n "$log" ]]; then
     printf '    last console log:\n' >&2
     printf '%s\n' "$log" | tail -n 20 | sed 's/^/    /' >&2
   else
     printf '    last console log: (empty)\n' >&2
   fi
-  printf '    next: sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm %s\n' "$vm" >&2
+  if [[ "${INCUS_AGENT_WAIT_SUGGEST_RESCUE:-1}" == 1 ]] \
+     && incus_console_shows_initramfs_fsck "$log"; then
+    printf '    next: sudo ./rescue-runner-disks.sh --apply --fsck-only --start --vm %s\n' "$vm" >&2
+  fi
   printf '    or inspect: incus console %s --show-log\n' "$vm" >&2
 }
 
 # Poll the agent until it answers, the VM leaves RUNNING, or the overall
 # deadline is hit. Each probe is itself bounded; the deadline is wall-clock
 # so a hung guest cannot stretch 90 tries into tens of minutes.
+#
+# INCUS_AGENT_WAIT_SECONDS (default 180) is the budget before the next
+# ping or console check is *started*. A ping already in flight can overrun
+# by about INCUS_PROBE_SECONDS + INCUS_PROBE_KILL_AFTER (15+5s), and a
+# console check similarly, so the observed wait can be ~40s longer.
 wait_for_incus_agent() {
   local vm="$1"
   local wait_s="${INCUS_AGENT_WAIT_SECONDS:-180}"
@@ -170,7 +186,7 @@ wait_for_incus_agent() {
     sleep "$sleep_for"
   done
   log="$(incus_console_show_log "$vm")"
-  if grep -qE 'RUN fsck MANUALLY|\(initramfs\)' <<<"$log"; then
+  if incus_console_shows_initramfs_fsck "$log"; then
     incus_agent_wait_report "$vm" \
       "$vm is RUNNING but stuck in initramfs fsck after ${wait_s} seconds (agent never came up)."
   else
