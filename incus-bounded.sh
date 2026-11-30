@@ -104,7 +104,7 @@ incus_run_bounded() {
 # -T together with --mode is rejected (cmd/incus/exec.go).
 incus_agent_ping() {
   if incus_is_function_mock; then
-    incus exec "$1" -- true >/dev/null 2>&1
+    incus exec "$1" -- true </dev/null >/dev/null 2>&1
     return
   fi
   incus_run_bounded "${INCUS_PROBE_SECONDS:-15}" \
@@ -113,7 +113,7 @@ incus_agent_ping() {
 
 incus_console_show_log() {
   if incus_is_function_mock || ! command -v timeout >/dev/null 2>&1; then
-    incus console --show-log "$1" 2>/dev/null || true
+    incus console --show-log "$1" </dev/null 2>/dev/null || true
     return 0
   fi
   incus_run_bounded "${INCUS_PROBE_SECONDS:-15}" console --show-log "$1" 2>/dev/null || true

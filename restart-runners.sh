@@ -202,11 +202,13 @@ main() {
     incus info "$ONLY_VM" >/dev/null 2>&1 || die "Instance '$ONLY_VM' does not exist."
     runners+=("$ONLY_VM")
   else
-    while IFS= read -r vm; do
+    local -a instances=()
+    mapfile -t instances < <(incus list --format csv -c n)
+    for vm in "${instances[@]}"; do
       [[ -n "$vm" ]] || continue
       role="$(incus config get "$vm" user.seele.role 2>/dev/null || true)"
       is_runner_role "$role" && runners+=("$vm")
-    done < <(incus list --format csv -c n)
+    done
   fi
 
   ((${#runners[@]} > 0)) || die "No provisioner-owned runner VMs were found."

@@ -437,7 +437,7 @@ install_incus() {
 }
 
 storage_driver() {
-  incus storage show "$1" 2>/dev/null | awk '$1 == "driver:" {print $2; exit}'
+  incus storage show "$1" </dev/null 2>/dev/null | awk '$1 == "driver:" {print $2; exit}'
 }
 
 vm_disk_size_bytes() {
@@ -496,7 +496,7 @@ pool_is_cow() {
   driver="$(storage_driver "$pool")"
   case "$driver" in
     btrfs|zfs) return 0 ;;
-    lvm) [[ "$(incus storage get "$pool" lvm.use_thinpool 2>/dev/null || true)" != false ]] ;;
+    lvm) [[ "$(incus storage get "$pool" lvm.use_thinpool </dev/null 2>/dev/null || true)" != false ]] ;;
     *) return 1 ;;
   esac
 }
@@ -1227,7 +1227,9 @@ cleanup_owned_resources() {
   log "🦋 Cleanup in the Sea of Quanta — discovering provisioner-owned resources"
 
   local name role runner_id record fleet_prefix profile_pool profile_network storage_owned network_owned
-  while IFS= read -r name; do
+  local -a instances=()
+  mapfile -t instances < <(incus list --format csv -c n)
+  for name in "${instances[@]}"; do
     [[ -n "$name" ]] || continue
     role="$(incus config get "$name" user.seele.role 2>/dev/null || true)"
     fleet_prefix="$(incus config get "$name" user.seele.fleet_prefix 2>/dev/null || true)"
@@ -1266,7 +1268,7 @@ cleanup_owned_resources() {
     esac
     log "Deleting owned runner VM '$name'"
     incus delete "$name" --force
-  done < <(incus list --format csv -c n)
+  done
 
   if incus info "$BASE_VM" >/dev/null 2>&1; then
     role="$(incus config get "$BASE_VM" user.seele.role 2>/dev/null || true)"

@@ -571,36 +571,40 @@ dir_bytes() {
 unused_old_image_bytes() {
   local age_days="$1" id created size created_epoch cutoff total=0
   local -A in_use=()
+  local -a ids=()
   cutoff=$(( $(date +%s) - age_days * 86400 ))
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
     in_use["$id"]=1
   done < <(docker ps -aq 2>/dev/null \
     | xargs -r docker inspect --format '{{.Image}}' 2>/dev/null || true)
-  while IFS= read -r id; do
+  mapfile -t ids < <(docker image ls -q --no-trunc 2>/dev/null | sort -u)
+  for id in "${ids[@]}"; do
     [[ -n "$id" ]] || continue
     [[ -z "${in_use[$id]:-}" ]] || continue
-    created="$(docker image inspect --format '{{.Created}}' "$id" 2>/dev/null || true)"
-    size="$(docker image inspect --format '{{.Size}}' "$id" 2>/dev/null || true)"
+    created="$(docker image inspect --format '{{.Created}}' "$id" </dev/null 2>/dev/null || true)"
+    size="$(docker image inspect --format '{{.Size}}' "$id" </dev/null 2>/dev/null || true)"
     [[ -n "$created" && -n "$size" ]] || continue
     created_epoch="$(date -d "$created" +%s 2>/dev/null || echo 0)"
     if ((created_epoch > 0 && created_epoch < cutoff)); then
       total=$(( total + size ))
     fi
-  done < <(docker image ls -q --no-trunc 2>/dev/null | sort -u)
+  done
   printf '%s\n' "$total"
 }
 
 dangling_volume_bytes() {
   local volume mountpoint total=0 size
-  while IFS= read -r volume; do
+  local -a volumes=()
+  mapfile -t volumes < <(docker volume ls -q --filter dangling=true 2>/dev/null || true)
+  for volume in "${volumes[@]}"; do
     [[ -n "$volume" ]] || continue
-    mountpoint="$(docker volume inspect --format '{{.Mountpoint}}' "$volume" 2>/dev/null || true)"
+    mountpoint="$(docker volume inspect --format '{{.Mountpoint}}' "$volume" </dev/null 2>/dev/null || true)"
     [[ -n "$mountpoint" && -d "$mountpoint" ]] || continue
     size="$(dir_bytes "$mountpoint")"
     [[ "$size" =~ ^[0-9]+$ ]] || size=0
     total=$(( total + size ))
-  done < <(docker volume ls -q --filter dangling=true 2>/dev/null || true)
+  done
   printf '%s\n' "$total"
 }
 
@@ -804,9 +808,10 @@ kill_vm_work() {
     sleep 2
     pkill -KILL -u runner -f "Runner.Worker" >/dev/null 2>&1 || true
     if command -v docker >/dev/null 2>&1; then
-      while IFS= read -r id; do
-        [[ -z "$id" ]] || docker kill "$id" >/dev/null 2>&1 || true
-      done < <(docker ps -q)
+      mapfile -t ids < <(docker ps -q)
+      for id in "${ids[@]}"; do
+        [[ -z "$id" ]] || docker kill "$id" </dev/null >/dev/null 2>&1 || true
+      done
     fi
   '
 }

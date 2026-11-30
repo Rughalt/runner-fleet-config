@@ -854,25 +854,29 @@ apply_to_vm() {
   write_guest_apply_script "$tmp/apply-docker-limits"
   if [[ "$INSTALL_DAILY_CLEANUP" == 1 ]]; then
     refresh_daily_cleanup_temp "$tmp/runner-daily-cleanup"
-    incus file push "$tmp/runner-daily-cleanup" "$vm/root/runner-daily-cleanup"
+    incus file push "$tmp/runner-daily-cleanup" "$vm/root/runner-daily-cleanup" </dev/null
   fi
-  incus file push "$tmp/apply-docker-limits" "$vm/root/apply-docker-limits"
+  incus file push "$tmp/apply-docker-limits" "$vm/root/apply-docker-limits" </dev/null
   incus exec "$vm" --env INSTALL_DAILY_CLEANUP="$INSTALL_DAILY_CLEANUP" \
     --env DAILY_CLEANUP_VOLUMES="$DAILY_CLEANUP_VOLUMES" \
-    -- bash /root/apply-docker-limits
-  incus exec "$vm" -- rm -f /root/apply-docker-limits /root/runner-daily-cleanup
+    -- bash /root/apply-docker-limits </dev/null
+  incus exec "$vm" -- rm -f /root/apply-docker-limits /root/runner-daily-cleanup </dev/null
   rm -rf -- "$tmp"
 }
 
 apply_to_all_incus() {
   local vm found=0
+  local -a instances=()
   command -v incus >/dev/null 2>&1 || { warn "Incus is not installed; skipping VMs."; return 0; }
   incus admin waitready --timeout=60
-  while IFS= read -r vm; do
+  # Materialize the list first: apply_to_vm runs incus exec/file push, which
+  # consume stdin and would silently skip remaining VMs from a `while read` pipe.
+  mapfile -t instances < <(owned_runner_vms)
+  for vm in "${instances[@]}"; do
     [[ -n "$vm" ]] || continue
     found=1
     apply_to_vm "$vm"
-  done < <(owned_runner_vms)
+  done
   [[ "$found" == 1 ]] || warn "No provisioner-owned runner VMs were found in the current Incus project."
 }
 
