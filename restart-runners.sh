@@ -50,6 +50,10 @@ exec 9>/run/lock/seele-runners.lock
 flock -n 9 || die "The runner provisioner or another maintenance run is active. Stop it or wait for it to finish."
 incus admin waitready --timeout=60
 
+# Bounded incus exec/console probes (timeout -k, no TTY, interruptible).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/incus-bounded.sh"
+
 is_runner_role() {
   case "$1" in
     runner-v1|github-runner-v1|forgejo-runner-v1) return 0 ;;
@@ -77,22 +81,7 @@ preflight_swap_disk_space() {
 }
 
 wait_for_agent() {
-  local vm="$1" tries=90 state
-  until incus exec "$vm" -- true >/dev/null 2>&1; do
-    state="$(incus list "$vm" --format csv -c s 2>/dev/null | head -n1)"
-    if [[ "$state" != RUNNING ]]; then
-      warn "$vm stopped while waiting for its Incus agent (state: ${state:-unknown})."
-      incus info "$vm" --show-log >&2 || true
-      return 1
-    fi
-    ((tries-=1))
-    if ((tries <= 0)); then
-      warn "$vm agent did not become available within 180 seconds."
-      incus info "$vm" --show-log >&2 || true
-      return 1
-    fi
-    sleep 2
-  done
+  wait_for_incus_agent "$1"
 }
 
 start_or_recover_vm() {
