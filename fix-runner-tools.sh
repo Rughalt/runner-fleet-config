@@ -131,7 +131,18 @@ tool_check() {
     java) timeout 20 "$bin" -version ;;
     node) timeout 20 "$bin" --version ;;
     go) timeout 20 "$bin" version ;;
-    flutter) timeout 20 "$bin" --version ;;
+    flutter)
+      # Run as the tree's owner: as root, flutter's own git calls hit the
+      # "dubious ownership" check (a healthy tree would look broken) and it
+      # could leave root-owned files in the runner's cache.
+      local owner
+      owner="$(stat -c %U -- "$bin" 2>/dev/null || true)"
+      if [[ "$EUID" == 0 && -n "$owner" && "$owner" != root ]]; then
+        (cd /tmp && runuser -u "$owner" -- timeout 20 "$bin" --version)
+      else
+        timeout 20 "$bin" --version
+      fi
+      ;;
     *) return 1 ;;
   esac
 }
