@@ -326,7 +326,8 @@ What it installs:
 1. **Per-job / idle Docker cleanup** — `/usr/local/sbin/runner-job-cleanup.sh`
    (the `.sh` suffix is required: `actions/runner` rejects hook scripts without
    `.sh`/`.ps1`/`.js`) runs `docker container prune`, dangling
-   `docker image prune`, and `docker builder prune --keep-storage 2GB`, each
+   `docker image prune`, and `docker builder prune --keep-storage 2GB` (or the
+   class's `DOCKER_BUILD_CACHE_LIMIT`), each
    wrapped in `timeout 300`. It never prunes volumes and never kills running
    containers. GitHub Actions runners set `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`
    in `/opt/actions-runner/.env` (the runner reads hooks from that file;
@@ -340,7 +341,8 @@ What it installs:
    if prune commands error.
 2. **Docker daemon limits** — merges into `/etc/docker/daemon.json` without
    replacing other keys:
-   `"builder":{"gc":{"enabled":true,"defaultKeepStorage":"5GB"}}`. `log-opts`
+   `"builder":{"gc":{"enabled":true,"defaultKeepStorage":"5GB"}}` (or the
+   class's `DOCKER_BUILD_CACHE_LIMIT`, see below). `log-opts`
    (`max-size=10m` / `max-file=3`) are added only when the current log-driver
    is `json-file`, `local`, or unset; other drivers are never overridden.
    Invalid JSON is left untouched. The merged file is validated with
@@ -448,6 +450,83 @@ unattended.
 New loop-backed pools and `resize-runner-storage.sh` keep a host free-space
 reserve (`MIN_HOST_FREE_GIB`, 12 GiB by default). `runner-fleet-status.sh`
 warns when host `/`, `/var`, `/var/lib/incus`, or an Incus pool crosses 85%.
+
+## Docker disk space per class
+
+Docker keeps its data in `/var/lib/docker` on the VM root disk, together with
+the OS, the class toolchain (JDK/Android/Flutter for `flutter`), runner
+workspaces and the guest swap file. The root disk is an Incus disk device in
+the profile's pool (`seele-cow` by default), sized by `VM_DISK`.
+
+For a class whose jobs need a known amount of Docker space, set
+`DOCKER_DISK_SIZE` in that class's env file (whole `MiB`/`GiB`/`TiB`). The
+root disk becomes `VM_DISK + DOCKER_DISK_SIZE`, so `VM_DISK` keeps meaning
+"everything except Docker". After each VM boots, the provisioner checks that
+`/var/lib/docker` has at least `DOCKER_DISK_SIZE` free and warns otherwise.
+The whole VM disk stays the hard upper bound, so Docker can never use more
+than the VM's root disk, and the existing builder GC, job cleanup and daily
+threshold prune still apply. Unset keeps the previous sizing.
+
+```bash
+# .env.topaz-docker8g: VM_DISK=15GiB + DOCKER_DISK_SIZE=16GiB -> 31GiB root disk
+sudo ENV_FILE="$PWD/.env.topaz-docker8g" ./provision-seele-runners.sh
+```
+
+New VMs get the bigger disk at creation, and cloud-init grows the partition
+and filesystem on first boot, so a new class needs nothing else.
+
+To add or raise `DOCKER_DISK_SIZE` on an existing fleet, grow each runner
+first with the supported offline path (it pauses the runner, stops the VM,
+grows the device, then the partition and filesystem), then rerun the
+provisioner, which finds the disk already at size:
+
+```bash
+sudo ./resize-runner-storage.sh --vm topaz-docker8g-trotter-01 --vm-size 31GiB --dry-run
+sudo ./resize-runner-storage.sh --vm topaz-docker8g-trotter-01 --vm-size 31GiB
+sudo ENV_FILE="$PWD/.env.topaz-docker8g" ./provision-seele-runners.sh
+```
+
+Always pass `--vm`: without it the resize script grows every owned runner VM
+on the host, including other classes. The provisioner warns with this exact
+command when a VM has less free Docker space than requested. Lowering the
+value never shrinks an existing disk. Disks are thin-provisioned, but make
+sure the pool has room for the larger VMs (`resize-runner-storage.sh
+--pool-size`).
+
+## Docker build cache per class
+
+Builds that install a lot from apt (for example shizuku with mecab) need more
+Docker build cache than the defaults keep: builder GC keeps 5GB, and the
+per-job hook, Forgejo idle timer, daily timer and on-demand cleaner prune the
+cache down to 2GB. Set `DOCKER_BUILD_CACHE_LIMIT` (Docker units `MB`/`GB`/
+`TB`, binary like Docker's own parsing) in a class's env file to use one value
+for all of them:
+
+- `daemon.json` `builder.gc.defaultKeepStorage`
+- `runner-job-cleanup.sh` (GitHub job-completed hook and Forgejo idle timer)
+- the conservative `docker builder prune --filter until=24h` in the daily
+  timer and in `cleanup-runner-disks.sh`
+
+The provisioner records the value in the guest as
+`/etc/runner-fleet-config/docker-build-cache.env`, and the cleanup scripts
+read it there, so a later `apply-docker-limits.sh --apply` or
+`cleanup-runner-disks.sh` keeps the class value. Unset removes the record and
+restores the previous 5GB/2GB behaviour. Docker is restarted only when
+`daemon.json` actually changes, and only while the runner is idle (otherwise
+the new limit applies at the next Docker restart, for example a VM reboot).
+
+Under disk pressure the old safety net still wins: when guest `/` is at least
+70% full the daily timer prunes the build cache to 2GB, and
+`--aggressive` / emergency cleanup removes all of it. So give such a class
+enough disk: `DOCKER_DISK_SIZE` should cover the cache plus images and
+containers. The provisioner warns when `DOCKER_BUILD_CACHE_LIMIT` is larger
+than `DOCKER_DISK_SIZE`. `.env.topaz-docker8g.example` uses an 8GB cache with
+16GiB of Docker space (root disk 31GiB), so cache, images and the OS stay
+below the 70% line.
+
+Existing VMs pick the value up on the next provisioner run for that class
+(`apply_docker_limits_to_guest` runs for every runner, new or existing); no
+resize is needed for the cache limit itself.
 
 ## Growing runner storage
 
@@ -638,6 +717,8 @@ Useful settings:
 | `RUNNER_LABELS` | `seele,selee-trotter,docker` | Extra comma-separated GitHub labels. |
 | `RUNNER_CLASS` | `general` | `general` = Docker + runner basics. `flutter` also installs JDK 17, Android SDK pieces, and Flutter into that class's golden image. Existing flutter clones get the host toolchain only after a golden rebuild. Never installs host Postgres. |
 | `VM_CPUS` / `VM_MEMORY` / `VM_DISK` | `2` / `1536MiB` / `15GiB` | Per-VM limits. |
+| `DOCKER_BUILD_CACHE_LIMIT` | unset | Docker build cache a class keeps, e.g. `8GB` (`MB`/`GB`/`TB`). Unset = 5GB builder GC and 2GB after each job; see [Docker build cache per class](#docker-build-cache-per-class). |
+| `DOCKER_DISK_SIZE` | unset | Extra root-disk space reserved for Docker, e.g. `8GiB`. The VM root disk becomes `VM_DISK + DOCKER_DISK_SIZE`; see [Docker disk space per class](#docker-disk-space-per-class). |
 | `HOST_SWAP_SIZE` | `2G` | Creates `/swapfile` only when the host has no active swap. |
 | `GUEST_SWAP_SIZE` | `1G` | Persistent swap baked into the golden VM and its clones. |
 | `DAILY_CLEANUP` | `1` | Enables conservative daily cleanup inside runner VMs. |
@@ -653,7 +734,8 @@ Useful settings:
 
 Use a separate env file, runner prefix, and base VM for every hardware class.
 The fleets can share the same Incus profile, network and storage pool. Example
-files `.env.topaz-flutter.example` and `.env.topaz-small.example` list labels,
+files `.env.topaz-flutter.example`, `.env.topaz-small.example` and
+`.env.topaz-docker8g.example` list labels,
 sizes, and the class tool contract. Copy them locally (never commit a filled
 `.env.*`) and provision a Flutter class, then a smaller general-purpose class:
 
