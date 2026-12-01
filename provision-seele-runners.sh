@@ -897,6 +897,9 @@ install -d -o runner -g runner -m 0755 /opt/hostedtoolcache
 
 install_flutter_android_toolchain() {
   local sdk=/opt/android-sdk flutter_dir=/opt/flutter tmp zip java_home sdkmanager
+  local ver remote expected actual
+  # Tools below run as `runner`, which cannot enter /root (the bootstrap cwd).
+  cd /tmp
   case "$(dpkg --print-architecture)" in
     amd64) java_home=/usr/lib/jvm/java-17-openjdk-amd64 ;;
     arm64) java_home=/usr/lib/jvm/java-17-openjdk-arm64 ;;
@@ -924,20 +927,26 @@ install_flutter_android_toolchain() {
   runuser -u runner -- env JAVA_HOME="$java_home" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
     "$sdkmanager" --sdk_root="$sdk" --install \
     'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
-  if [[ ! -x "$flutter_dir/bin/flutter" ]]; then
+  # /opt/flutter is owned by runner, so git runs as runner too; root would hit
+  # git's "dubious ownership" check. An existing checkout at the expected
+  # commit (e.g. from an interrupted earlier bootstrap) is reused.
+  ver="${FLUTTER_VERSION:-3.44.1}"
+  remote="$(git ls-remote https://github.com/flutter/flutter.git \
+    "refs/tags/${ver}^{}" "refs/tags/${ver}" "refs/heads/${ver}" || true)"
+  expected="$(awk '/\^\{\}/ {print $1; exit}' <<<"$remote")"
+  [[ -n "$expected" ]] || expected="$(awk 'NF {print $1; exit}' <<<"$remote")"
+  [[ -n "$expected" ]] || echo "warning: git ls-remote returned nothing for Flutter ${ver}; skipping HEAD check" >&2
+  actual=""
+  if [[ -x "$flutter_dir/bin/flutter" ]]; then
+    actual="$(runuser -u runner -- git -C "$flutter_dir" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ -z "$actual" || ( -n "$expected" && "$actual" != "$expected" ) ]]; then
     rm -rf -- "$flutter_dir"
-    git clone --depth 1 --branch "${FLUTTER_VERSION:-3.44.1}" \
+    git clone --depth 1 --branch "$ver" \
       https://github.com/flutter/flutter.git "$flutter_dir"
     chown -R runner:runner "$flutter_dir"
-    ver="${FLUTTER_VERSION:-3.44.1}"
-    remote="$(git ls-remote https://github.com/flutter/flutter.git \
-      "refs/tags/${ver}^{}" "refs/tags/${ver}" "refs/heads/${ver}" || true)"
-    expected="$(awk '/\^\{\}/ {print $1; exit}' <<<"$remote")"
-    [[ -n "$expected" ]] || expected="$(awk 'NF {print $1; exit}' <<<"$remote")"
-    actual="$(git -C "$flutter_dir" rev-parse HEAD)"
-    if [[ -z "$expected" ]]; then
-      echo "warning: git ls-remote returned nothing for Flutter ${ver}; skipping HEAD check" >&2
-    elif [[ "$actual" != "$expected" ]]; then
+    actual="$(runuser -u runner -- git -C "$flutter_dir" rev-parse HEAD)"
+    if [[ -n "$expected" && "$actual" != "$expected" ]]; then
       echo "Flutter HEAD $actual does not match ${ver} ($expected)" >&2
       exit 1
     fi
