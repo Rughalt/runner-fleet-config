@@ -59,7 +59,10 @@ check "job-cleanup is valid bash" bash -n "$JOB"
 check "job-cleanup prunes stopped containers" grep -q 'docker container prune' "$JOB"
 check "job-cleanup prunes dangling images only" grep -q 'docker image prune -f' "$JOB"
 check_not "job-cleanup does not prune all unused images" grep -q 'docker image prune -af' "$JOB"
-check "job-cleanup keeps 2GB of build cache" grep -q -- '--keep-storage 2GB' "$JOB"
+check "job-cleanup keeps 2GB of build cache by default" grep -q '^keep=2GB$' "$JOB"
+check "job-cleanup prunes builder cache down to the class limit" grep -q -- '--keep-storage "$keep"' "$JOB"
+check "job-cleanup reads the recorded class build-cache limit" \
+  grep -q '/etc/runner-fleet-config/docker-build-cache.env' "$JOB"
 check_not "job-cleanup never prunes volumes" grep -q 'volume prune' "$JOB"
 check_not "job-cleanup never kills containers" grep -qE 'docker (kill|rm)' "$JOB"
 check "job-cleanup uses a safe PATH for runsvc.sh .path" grep -q '/usr/sbin:/usr/bin:/sbin:/bin' "$JOB"
@@ -104,6 +107,38 @@ merge_daemon_json
 check "merge adds log-opts for the local log-driver without changing it" \
   jq -e '.["log-driver"] == "local" and .["log-opts"]["max-size"] == "10m" and .builder.gc.enabled == true' \
     "$WORK/etc/docker/daemon.json"
+
+echo
+echo "== DOCKER_BUILD_CACHE_LIMIT =="
+
+printf '%s\n' '{}' >"$WORK/etc/docker/daemon.json"
+DRY_RUN=0
+DOCKER_BUILD_CACHE_LIMIT=8GB resolve_build_cache_limit
+check "a class limit is recorded in the guest" \
+  grep -qx 'DOCKER_BUILD_CACHE_LIMIT=8GB' "$WORK/etc/runner-fleet-config/docker-build-cache.env"
+check "a class limit sets the prune keep-storage" test "$BUILDER_KEEP_STORAGE" = 8GB
+merge_daemon_json
+check "a class limit sets builder GC defaultKeepStorage" \
+  jq -e '.builder.gc.defaultKeepStorage == "8GB"' "$WORK/etc/docker/daemon.json"
+BUILDER_KEEP_STORAGE=2GB DAEMON_KEEP_STORAGE=5GB
+DOCKER_BUILD_CACHE_LIMIT='' resolve_build_cache_limit
+check "a standalone run keeps the recorded class limit" test "$DAEMON_KEEP_STORAGE" = 8GB
+if merge_daemon_json; then
+  fail "an unchanged class limit does not change daemon.json"
+else
+  pass "an unchanged class limit does not change daemon.json"
+fi
+BUILDER_KEEP_STORAGE=2GB DAEMON_KEEP_STORAGE=5GB
+DOCKER_BUILD_CACHE_LIMIT=default resolve_build_cache_limit
+check "default removes the recorded class limit" \
+  test ! -e "$WORK/etc/runner-fleet-config/docker-build-cache.env"
+merge_daemon_json
+check "default restores the 5GB builder GC" \
+  jq -e '.builder.gc.defaultKeepStorage == "5GB"' "$WORK/etc/docker/daemon.json"
+check "default restores the 2GB prune keep-storage" test "$BUILDER_KEEP_STORAGE" = 2GB
+check_not "an invalid class limit is rejected" \
+  bash -c 'source "$1"; APPLY_DOCKER_LIMITS_ROOT="$2" DRY_RUN=0 DOCKER_BUILD_CACHE_LIMIT=8G resolve_build_cache_limit' \
+  _ "$SCRIPT_DIR/apply-docker-limits.sh" "$WORK"
 
 echo
 echo "== dry-run writes nothing =="

@@ -133,6 +133,20 @@ CONSTANTS
 
 write_cleanup_helpers() {
   cat <<'HELPERS'
+# Build cache that conservative prunes keep: the runner class's
+# DOCKER_BUILD_CACHE_LIMIT recorded by the provisioner, else 2GB.
+build_cache_keep_storage() {
+  local file=/etc/runner-fleet-config/docker-build-cache.env value=""
+  if [[ -r "$file" ]]; then
+    value="$(sed -n 's/^DOCKER_BUILD_CACHE_LIMIT=//p' "$file" | tail -n1)"
+  fi
+  if [[ "$value" =~ ^[1-9][0-9]*(MB|GB|TB)$ ]]; then
+    printf '%s\n' "$value"
+  else
+    printf '2GB\n'
+  fi
+}
+
 # Potato state user when present; otherwise the guest `runner` account.
 runner_identity() {
   RUNNER_ACCT=runner
@@ -441,7 +455,7 @@ fi
 docker container prune -f --filter 'until=24h'
 docker network prune -f --filter 'until=24h'
 docker image prune -af --filter 'until=168h'
-docker builder prune -af --filter 'until=24h' --keep-storage 2GB \
+docker builder prune -af --filter 'until=24h' --keep-storage "$(build_cache_keep_storage)" \
   || docker builder prune -af --filter 'until=24h'
 if [[ "${DAILY_CLEANUP_VOLUMES:-0}" == 1 ]]; then
   docker volume prune -af || docker volume prune -f
@@ -506,7 +520,7 @@ else
   docker container prune -f --filter 'until=24h'
   docker network prune -f --filter 'until=24h'
   docker image prune -af --filter 'until=168h'
-  docker builder prune -af --filter 'until=24h' --keep-storage 2GB \
+  docker builder prune -af --filter 'until=24h' --keep-storage "$(build_cache_keep_storage)" \
     || docker builder prune -af --filter 'until=24h'
 fi
 if [[ "$include_volumes" == 1 ]]; then
@@ -1143,7 +1157,7 @@ clean_docker() {
     docker container prune -f --filter 'until=24h'
     docker network prune -f --filter 'until=24h'
     docker image prune -af --filter 'until=168h'
-    docker builder prune -af --filter 'until=24h' --keep-storage 2GB \
+    docker builder prune -af --filter 'until=24h' --keep-storage "$(build_cache_keep_storage)" \
       || docker builder prune -af --filter 'until=24h'
   fi
   if [[ "$include_volumes" == 1 ]]; then

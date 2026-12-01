@@ -33,7 +33,7 @@ load_local_env() {
       MIN_HOST_RAM_MIB|MIN_HOST_DISK_GIB|MIN_HOST_FREE_GIB|FORGEJO_URL|FORGEJO_TOKEN|FORGEJO_API_TOKEN|\
       FORGEJO_RUNNER_VERSION|FORGEJO_RUNNER_COUNT|FORGEJO_RUNNER_PREFIX|FORGEJO_SCOPE|\
       FORGEJO_LABELS|RUNNER_PROVIDER|HOST_SWAP_SIZE|GUEST_SWAP_SIZE|DAILY_CLEANUP|\
-      DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION|DOCKER_DISK_SIZE)
+      DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION|DOCKER_DISK_SIZE|DOCKER_BUILD_CACHE_LIMIT)
         if [[ ! -v "$key" ]]; then
           printf -v "$key" '%s' "$value"
           export "$key"
@@ -70,6 +70,7 @@ VM_CPUS="${VM_CPUS:-2}"
 VM_MEMORY="${VM_MEMORY:-1536MiB}"
 VM_DISK="${VM_DISK:-15GiB}"
 DOCKER_DISK_SIZE="${DOCKER_DISK_SIZE:-}"
+DOCKER_BUILD_CACHE_LIMIT="${DOCKER_BUILD_CACHE_LIMIT:-}"
 HOST_SWAP_SIZE="${HOST_SWAP_SIZE:-2G}"
 GUEST_SWAP_SIZE="${GUEST_SWAP_SIZE:-1G}"
 DAILY_CLEANUP="${DAILY_CLEANUP:-1}"
@@ -136,6 +137,9 @@ Common settings:
   DOCKER_DISK_SIZE=8GiB    Optional. Extra root-disk space reserved for Docker on
                           top of VM_DISK; provisioning warns if a VM has less
                           free space than this. Unset = root disk is VM_DISK.
+  DOCKER_BUILD_CACHE_LIMIT=8GB  Optional. Docker build cache kept by builder GC
+                          and by the per-job/daily prunes (MB/GB/TB). Unset =
+                          5GB GC and 2GB after each job, as before.
   HOST_SWAP_SIZE=2G        Persistent swap on the VPS host (keeps existing swap).
   GUEST_SWAP_SIZE=1G       Persistent swap baked into the golden VM.
   DAILY_CLEANUP=1          Daily Docker/cache cleanup timer inside runner VMs.
@@ -209,6 +213,21 @@ if [[ -n "$DOCKER_DISK_SIZE" ]]; then
     VM_ROOT_DISK="${root_mib}MiB"
   fi
   unset root_mib
+fi
+if [[ -n "$DOCKER_BUILD_CACHE_LIMIT" ]]; then
+  [[ "$DOCKER_BUILD_CACHE_LIMIT" =~ ^([1-9][0-9]*)(MB|GB|TB)$ ]] \
+    || die "DOCKER_BUILD_CACHE_LIMIT must look like 8GB, 512MB or 1TB (Docker units); got '$DOCKER_BUILD_CACHE_LIMIT'."
+  # Docker parses these units as binary (GB = GiB), so they compare in MiB.
+  case "${BASH_REMATCH[2]}" in
+    MB) cache_mib="${BASH_REMATCH[1]}" ;;
+    GB) cache_mib="$((BASH_REMATCH[1] * 1024))" ;;
+    TB) cache_mib="$((BASH_REMATCH[1] * 1024 * 1024))" ;;
+  esac
+  if [[ -n "$DOCKER_DISK_SIZE" ]] && (( cache_mib > $(size_to_mib "$DOCKER_DISK_SIZE") )); then
+    printf 'WARNING: DOCKER_BUILD_CACHE_LIMIT=%s is larger than DOCKER_DISK_SIZE=%s; images and containers need room too.\n' \
+      "$DOCKER_BUILD_CACHE_LIMIT" "$DOCKER_DISK_SIZE" >&2
+  fi
+  unset cache_mib
 fi
 [[ "$RUNNER_CLASS" =~ ^(general|flutter)$ ]] || die "RUNNER_CLASS must be general or flutter."
 [[ "$FLUTTER_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || die "FLUTTER_VERSION looks invalid."
@@ -890,6 +909,7 @@ apply_docker_limits_to_guest() {
   fi
   incus exec "$vm" --env INSTALL_DAILY_CLEANUP="${DAILY_CLEANUP:-1}" \
     --env DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}" \
+    --env DOCKER_BUILD_CACHE_LIMIT="${DOCKER_BUILD_CACHE_LIMIT:-default}" \
     -- bash /root/apply-docker-limits
   incus exec "$vm" -- rm -f /root/apply-docker-limits /root/runner-daily-cleanup
 }
@@ -1135,6 +1155,7 @@ ensure_base_vm() {
       --env GUEST_SWAP_SIZE="$GUEST_SWAP_SIZE" --env DAILY_CLEANUP="$DAILY_CLEANUP" \
       --env DAILY_CLEANUP_VOLUMES="$DAILY_CLEANUP_VOLUMES" \
       --env RUNNER_CLASS="$RUNNER_CLASS" --env FLUTTER_VERSION="$FLUTTER_VERSION" \
+      --env DOCKER_BUILD_CACHE_LIMIT="${DOCKER_BUILD_CACHE_LIMIT:-default}" \
       -- bash /root/base-bootstrap.sh
     incus exec "$BASE_VM" -- rm -f /root/base-bootstrap.sh
   fi
