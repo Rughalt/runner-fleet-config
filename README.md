@@ -449,6 +449,48 @@ New loop-backed pools and `resize-runner-storage.sh` keep a host free-space
 reserve (`MIN_HOST_FREE_GIB`, 12 GiB by default). `runner-fleet-status.sh`
 warns when host `/`, `/var`, `/var/lib/incus`, or an Incus pool crosses 85%.
 
+## Docker disk space per class
+
+Docker keeps its data in `/var/lib/docker` on the VM root disk, together with
+the OS, the class toolchain (JDK/Android/Flutter for `flutter`), runner
+workspaces and the guest swap file. The root disk is an Incus disk device in
+the profile's pool (`seele-cow` by default), sized by `VM_DISK`.
+
+For a class whose jobs need a known amount of Docker space, set
+`DOCKER_DISK_SIZE` in that class's env file (whole `MiB`/`GiB`/`TiB`). The
+root disk becomes `VM_DISK + DOCKER_DISK_SIZE`, so `VM_DISK` keeps meaning
+"everything except Docker". After each VM boots, the provisioner checks that
+`/var/lib/docker` has at least `DOCKER_DISK_SIZE` free and warns otherwise.
+The whole VM disk stays the hard upper bound, so Docker can never use more
+than the VM's root disk, and the existing builder GC, job cleanup and daily
+threshold prune still apply. Unset keeps the previous sizing.
+
+```bash
+# .env.topaz-docker8g: VM_DISK=15GiB + DOCKER_DISK_SIZE=8GiB -> 23GiB root disk
+sudo ENV_FILE="$PWD/.env.topaz-docker8g" ./provision-seele-runners.sh
+```
+
+New VMs get the bigger disk at creation, and cloud-init grows the partition
+and filesystem on first boot, so a new class needs nothing else.
+
+To add or raise `DOCKER_DISK_SIZE` on an existing fleet, grow each runner
+first with the supported offline path (it pauses the runner, stops the VM,
+grows the device, then the partition and filesystem), then rerun the
+provisioner, which finds the disk already at size:
+
+```bash
+sudo ./resize-runner-storage.sh --vm topaz-docker8g-trotter-01 --vm-size 23GiB --dry-run
+sudo ./resize-runner-storage.sh --vm topaz-docker8g-trotter-01 --vm-size 23GiB
+sudo ENV_FILE="$PWD/.env.topaz-docker8g" ./provision-seele-runners.sh
+```
+
+Always pass `--vm`: without it the resize script grows every owned runner VM
+on the host, including other classes. The provisioner warns with this exact
+command when a VM has less free Docker space than requested. Lowering the
+value never shrinks an existing disk. Disks are thin-provisioned, but make
+sure the pool has room for the larger VMs (`resize-runner-storage.sh
+--pool-size`).
+
 ## Growing runner storage
 
 `resize-runner-storage.sh` safely grows (never shrinks) an Incus-managed
@@ -638,6 +680,7 @@ Useful settings:
 | `RUNNER_LABELS` | `seele,selee-trotter,docker` | Extra comma-separated GitHub labels. |
 | `RUNNER_CLASS` | `general` | `general` = Docker + runner basics. `flutter` also installs JDK 17, Android SDK pieces, and Flutter into that class's golden image. Existing flutter clones get the host toolchain only after a golden rebuild. Never installs host Postgres. |
 | `VM_CPUS` / `VM_MEMORY` / `VM_DISK` | `2` / `1536MiB` / `15GiB` | Per-VM limits. |
+| `DOCKER_DISK_SIZE` | unset | Extra root-disk space reserved for Docker, e.g. `8GiB`. The VM root disk becomes `VM_DISK + DOCKER_DISK_SIZE`; see [Docker disk space per class](#docker-disk-space-per-class). |
 | `HOST_SWAP_SIZE` | `2G` | Creates `/swapfile` only when the host has no active swap. |
 | `GUEST_SWAP_SIZE` | `1G` | Persistent swap baked into the golden VM and its clones. |
 | `DAILY_CLEANUP` | `1` | Enables conservative daily cleanup inside runner VMs. |
@@ -653,7 +696,8 @@ Useful settings:
 
 Use a separate env file, runner prefix, and base VM for every hardware class.
 The fleets can share the same Incus profile, network and storage pool. Example
-files `.env.topaz-flutter.example` and `.env.topaz-small.example` list labels,
+files `.env.topaz-flutter.example`, `.env.topaz-small.example` and
+`.env.topaz-docker8g.example` list labels,
 sizes, and the class tool contract. Copy them locally (never commit a filled
 `.env.*`) and provision a Flutter class, then a smaller general-purpose class:
 
