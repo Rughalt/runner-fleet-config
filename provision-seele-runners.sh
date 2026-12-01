@@ -979,7 +979,8 @@ if [[ "${GUEST_SWAP_SIZE:-1G}" != 0 ]]; then
   fi
   grep -Eq '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab \
     || printf '/swapfile none swap sw 0 0\n' >>/etc/fstab
-  swapon "$swapfile"
+  # A rerun restarts the VM, and fstab has already activated the swap file.
+  swapon --noheadings --show=NAME | grep -xF "$swapfile" >/dev/null || swapon "$swapfile"
 fi
 
 if [[ "${DAILY_CLEANUP:-1}" == 1 ]]; then
