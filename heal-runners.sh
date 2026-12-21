@@ -871,7 +871,7 @@ repair_forgejo_vm() {
 # --------------------------------------------------------------- Local potato
 
 repair_potato() {
-  local provider name user org group url scope record status service labels replace
+  local provider name user org group url scope record status service labels replace github_repo
   if [[ ! -s "$POTATO_STATE" ]]; then
     if [[ -f "$POTATO_GITHUB_DIR/$MANAGED_MARKER" || -f /etc/forgejo-runner/$MANAGED_MARKER ]]; then
       warn "Managed runner files exist but $POTATO_STATE is missing; refusing to guess."
@@ -886,6 +886,12 @@ repair_potato() {
   user="$(jq -r '.user // "runner"' "$POTATO_STATE")"
 
   if [[ "$provider" == github ]]; then
+    github_repo="$(jq -r '.github_repo // empty' "$POTATO_STATE")"
+    if [[ -n "$github_repo" ]]; then
+      warn "Potato runner '$name' is repo-scoped ($github_repo); use provision-potato-runner.sh with its matching GITHUB_REPO settings."
+      FAILURES+=("$name: repo-scoped potato requires the direct provisioner")
+      return
+    fi
     need_github
     org="$(jq -r '.org // empty' "$POTATO_STATE")"; [[ -n "$org" ]] || org="$ORG"
     group="$(jq -r '.group // empty' "$POTATO_STATE")"; [[ -n "$group" ]] || group="$RUNNER_GROUP"

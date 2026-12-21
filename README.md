@@ -44,31 +44,46 @@ a version directory is removed together with its `.complete` marker, and nested
 ## Direct runner on a small Ubuntu host (Mikr.us potato)
 
 `provision-potato-runner.sh` installs exactly one persistent runner directly on
-an Ubuntu machine that already has a working Docker daemon. It does not use
-Incus and never installs, removes, or prunes host Docker. After the runner is
-registered it runs `apply-docker-limits.sh`, which merges builder GC and
-json-file/local log rotation into `/etc/docker/daemon.json` without clobbering
-other keys (existing log-drivers other than json-file/local are left alone) and
-restarts Docker only when no runner job or containers are running. Because
-the runner user belongs to the Docker group, treat it as root-equivalent and run
-only trusted workflows on this machine.
+an Ubuntu (amd64/arm64) systemd host without Incus. If Docker is absent it
+installs Ubuntu's `docker.io` package and enables the daemon; it does not
+replace an existing install. A stopped or broken Docker install is reported
+rather than repaired automatically. `INSTALL_DOCKER=0` requires preinstalled Docker.
 
-At first installation, an omitted `RUNNER_NAME` is randomly selected from a
-cake menu such as `cakecat-tiramisu`, `cakecat-brownie`, or `cakecat-pavlova`.
-Before persisting the choice, the script checks the selected GitHub organization
-or Forgejo scope and skips cake names that are already registered. The choice is
-then persisted under `/etc/runner-fleet-config`, so reruns retain the same
-identity. You can instead set an explicit `cakecat-<cake>` name in `.env`; an
-occupied explicit name is reported rather than replaced automatically.
+The runner user is added to the Docker group, which is **root-equivalent**.
+Use a dedicated host and trusted workflows; don't run untrusted PRs on it.
+Repository mode does not tune an existing daemon by default. Set
+`APPLY_DOCKER_LIMITS=0` to skip tuning even on fresh installs, or `=1` to
+explicitly apply the fleet GC/log/cleanup policy to existing Docker. Org and
+Forgejo modes still apply the fleet policy by default.
 
-For GitHub, copy the potato example and fill in the token and organization:
+### GitHub personal repository (no organization)
+
+Make a fine-grained PAT owned by the account that administers the target repo.
+Select only that repository and grant repository **Administration: Read and
+write**. The script exchanges the PAT for the short-lived GitHub runner
+registration token. Keep the PAT on the host in a root-only file, not in Git,
+workflow YAML, chat, shell history, or a runner user's home. From a trusted
+checkout on a dedicated host:
 
 ```bash
-cp .env.potato.example .env
-nano .env
-chmod 600 .env
-sudo ./provision-potato-runner.sh
+sudo install -m 0600 .env.potato.example /root/zimniok.env
+sudoedit /root/zimniok.env
+sudo ENV_FILE=/root/zimniok.env ./provision-potato-runner.sh
 ```
+
+Set `GITHUB_REPO=OWNER/REPOSITORY` and `GH_TOKEN=github_pat_...`. Leave
+`ORG` and `RUNNER_GROUP` commented out. For a Zimniok-specific selector,
+set `RUNNER_NAME=zimniok` and `GITHUB_LABELS=cakecat,potato,mikrus,zimniok`
+before the first run; the target workflow uses `runs-on: [self-hosted, zimniok]`.
+A public repository requires explicit `ALLOW_PUBLIC_GITHUB_REPO=1`.
+Avoid shared/production hosts and jobs from untrusted contributors.
+
+For an organization runner, set `ORG` (and optionally `RUNNER_GROUP`)
+instead of `GITHUB_REPO`. An omitted `RUNNER_NAME` is chosen and persisted
+after checking for name collisions in the selected scope. The provisioner
+will not repurpose an existing managed runner for a different scope. Use the
+matching config for `--cleanup`; repo-scoped runners are not re-registered
+by the organization fleet healer.
 
 GitHub automatically supplies `self-hosted`, `Linux`, and the architecture label
 (`X64` on an amd64 Mikr.us). The provisioner adds `cakecat`, `potato`, and
