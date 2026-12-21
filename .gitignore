@@ -4,5 +4,6 @@
 !.env.potato.example
 !.env.topaz-small.example
 !.env.topaz-flutter.example
+!.env.topaz-docker8g.example
 *.tar.gz
 *.log

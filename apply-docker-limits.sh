@@ -21,8 +21,11 @@ readonly GITHUB_HOOK_KEY=ACTIONS_RUNNER_HOOK_JOB_COMPLETED
 FORGEJO_CACHE_DIR="${FORGEJO_CACHE_DIR:-/home/runner/.cache/actcache}"
 DAEMON_JSON_PREV=""
 DOCKER_RESTART_FAILED=0
-readonly BUILDER_KEEP_STORAGE=2GB
-readonly DAEMON_KEEP_STORAGE=5GB
+# Defaults when no class limit is recorded. A runner class can override both
+# with DOCKER_BUILD_CACHE_LIMIT, which the provisioner records in the guest.
+BUILDER_KEEP_STORAGE=2GB
+DAEMON_KEEP_STORAGE=5GB
+readonly BUILD_CACHE_ENV=/etc/runner-fleet-config/docker-build-cache.env
 readonly LOG_MAX_SIZE=10m
 readonly LOG_MAX_FILE=3
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -186,11 +189,64 @@ else
   run_docker container prune -f >/dev/null || true
 fi
 run_docker image prune -f >/dev/null || true
-run_docker builder prune -f --keep-storage 2GB >/dev/null \
+# Keep the class build-cache limit recorded by the provisioner, else 2GB.
+keep=2GB
+if [[ -r /etc/runner-fleet-config/docker-build-cache.env ]]; then
+  v="$(sed -n 's/^DOCKER_BUILD_CACHE_LIMIT=//p' /etc/runner-fleet-config/docker-build-cache.env | tail -n1)"
+  [[ "$v" =~ ^[1-9][0-9]*(MB|GB|TB)$ ]] && keep="$v"
+fi
+run_docker builder prune -f --keep-storage "$keep" >/dev/null \
   || run_docker builder prune -f >/dev/null \
   || true
 exit 0
 EOF
+}
+
+# DOCKER_BUILD_CACHE_LIMIT from the provisioner: a size records it in the
+# guest, "default" removes the record, and empty (a standalone retrofit run)
+# keeps whatever is recorded. The recorded value replaces both the daemon GC
+# keep-storage and the per-job/daily prune keep-storage.
+resolve_build_cache_limit() {
+  local file current="" tmp
+  file="$(limits_path "$BUILD_CACHE_ENV")"
+  if [[ -r "$file" ]]; then
+    current="$(sed -n 's/^DOCKER_BUILD_CACHE_LIMIT=//p' "$file" | tail -n1)"
+  fi
+  case "${DOCKER_BUILD_CACHE_LIMIT:-}" in
+    "") : ;;
+    default)
+      if [[ -e "$file" ]]; then
+        if [[ "$DRY_RUN" == 1 ]]; then
+          note "would remove $BUILD_CACHE_ENV (back to default build-cache limits)"
+        else
+          rm -f -- "$file"
+          note "removed $BUILD_CACHE_ENV (back to default build-cache limits)"
+        fi
+      fi
+      current=""
+      ;;
+    *)
+      [[ "$DOCKER_BUILD_CACHE_LIMIT" =~ ^[1-9][0-9]*(MB|GB|TB)$ ]] \
+        || die "DOCKER_BUILD_CACHE_LIMIT must look like 8GB, 512MB or 1TB; got '$DOCKER_BUILD_CACHE_LIMIT'."
+      if [[ "$current" != "$DOCKER_BUILD_CACHE_LIMIT" ]]; then
+        if [[ "$DRY_RUN" == 1 ]]; then
+          note "would record DOCKER_BUILD_CACHE_LIMIT=$DOCKER_BUILD_CACHE_LIMIT in $BUILD_CACHE_ENV"
+        else
+          install -d -m 0755 "$(dirname -- "$file")"
+          tmp="$(mktemp)"
+          printf 'DOCKER_BUILD_CACHE_LIMIT=%s\n' "$DOCKER_BUILD_CACHE_LIMIT" >"$tmp"
+          chmod 0644 "$tmp"
+          mv -f "$tmp" "$file"
+          note "recorded DOCKER_BUILD_CACHE_LIMIT=$DOCKER_BUILD_CACHE_LIMIT in $BUILD_CACHE_ENV"
+        fi
+      fi
+      current="$DOCKER_BUILD_CACHE_LIMIT"
+      ;;
+  esac
+  if [[ "$current" =~ ^[1-9][0-9]*(MB|GB|TB)$ ]]; then
+    DAEMON_KEEP_STORAGE="$current"
+    BUILDER_KEEP_STORAGE="$current"
+  fi
 }
 
 write_job_cleanup_script() {
@@ -715,6 +771,7 @@ apply_docker_limits_on_host() {
   fi
 
   log "Applying Docker / runner disk limits (dry-run=$DRY_RUN)"
+  resolve_build_cache_limit
   install_job_cleanup
   if merge_daemon_json; then
     daemon_changed=0
@@ -771,6 +828,7 @@ write_guest_apply_script() {
     printf 'FORGEJO_CACHE_DIR=%q\n' "$FORGEJO_CACHE_DIR"
     printf 'BUILDER_KEEP_STORAGE=%q\n' "$BUILDER_KEEP_STORAGE"
     printf 'DAEMON_KEEP_STORAGE=%q\n' "$DAEMON_KEEP_STORAGE"
+    printf 'BUILD_CACHE_ENV=%q\n' "$BUILD_CACHE_ENV"
     printf 'LOG_MAX_SIZE=%q\n' "$LOG_MAX_SIZE"
     printf 'LOG_MAX_FILE=%q\n' "$LOG_MAX_FILE"
     printf 'POTATO_STATE=%q\n' "$POTATO_STATE"
@@ -779,7 +837,7 @@ write_guest_apply_script() {
     declare -f log warn note die \
       limits_path limits_systemctl limits_docker_busy limits_runner_user \
       runner_job_is_running github_runner_present forgejo_runner_present \
-      potato_provider job_cleanup_body install_job_cleanup \
+      potato_provider job_cleanup_body resolve_build_cache_limit install_job_cleanup \
       remove_legacy_job_cleanup validate_daemon_json_file restore_daemon_json \
       merge_daemon_json maybe_restart_docker install_fstrim_timer write_unit_file \
       install_idle_cleanup_units enable_idle_cleanup_timer install_daily_cleanup \

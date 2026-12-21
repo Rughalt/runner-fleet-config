@@ -33,7 +33,7 @@ load_local_env() {
       MIN_HOST_RAM_MIB|MIN_HOST_DISK_GIB|MIN_HOST_FREE_GIB|FORGEJO_URL|FORGEJO_TOKEN|FORGEJO_API_TOKEN|\
       FORGEJO_RUNNER_VERSION|FORGEJO_RUNNER_COUNT|FORGEJO_RUNNER_PREFIX|FORGEJO_SCOPE|\
       FORGEJO_LABELS|RUNNER_PROVIDER|HOST_SWAP_SIZE|GUEST_SWAP_SIZE|DAILY_CLEANUP|\
-      DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION)
+      DAILY_CLEANUP_VOLUMES|RUNNER_CLASS|FLUTTER_VERSION|DOCKER_DISK_SIZE|DOCKER_BUILD_CACHE_LIMIT)
         if [[ ! -v "$key" ]]; then
           printf -v "$key" '%s' "$value"
           export "$key"
@@ -69,6 +69,8 @@ POOL_SIZE_GIB="${POOL_SIZE_GIB:-}"
 VM_CPUS="${VM_CPUS:-2}"
 VM_MEMORY="${VM_MEMORY:-1536MiB}"
 VM_DISK="${VM_DISK:-15GiB}"
+DOCKER_DISK_SIZE="${DOCKER_DISK_SIZE:-}"
+DOCKER_BUILD_CACHE_LIMIT="${DOCKER_BUILD_CACHE_LIMIT:-}"
 HOST_SWAP_SIZE="${HOST_SWAP_SIZE:-2G}"
 GUEST_SWAP_SIZE="${GUEST_SWAP_SIZE:-1G}"
 DAILY_CLEANUP="${DAILY_CLEANUP:-1}"
@@ -132,6 +134,12 @@ Common settings:
   RUNNER_COUNT=2           Number of VMs (selee-trotter-01, -02, ...).
   RUNNER_LABELS=...        Extra GitHub labels (comma-separated).
   VM_CPUS=2 VM_MEMORY=1536MiB VM_DISK=15GiB
+  DOCKER_DISK_SIZE=8GiB    Optional. Extra root-disk space reserved for Docker on
+                          top of VM_DISK; provisioning warns if a VM has less
+                          free space than this. Unset = root disk is VM_DISK.
+  DOCKER_BUILD_CACHE_LIMIT=8GB  Optional. Docker build cache kept by builder GC
+                          and by the per-job/daily prunes (MB/GB/TB). Unset =
+                          5GB GC and 2GB after each job, as before.
   HOST_SWAP_SIZE=2G        Persistent swap on the VPS host (keeps existing swap).
   GUEST_SWAP_SIZE=1G       Persistent swap baked into the golden VM.
   DAILY_CLEANUP=1          Daily Docker/cache cleanup timer inside runner VMs.
@@ -180,6 +188,47 @@ esac
 [[ "$GUEST_SWAP_SIZE" =~ ^(0|[1-9][0-9]*[MG])$ ]] || die "GUEST_SWAP_SIZE must be 0 or look like 1G/1024M."
 [[ "$DAILY_CLEANUP" =~ ^[01]$ ]] || die "DAILY_CLEANUP must be 0 or 1."
 [[ "$DAILY_CLEANUP_VOLUMES" =~ ^[01]$ ]] || die "DAILY_CLEANUP_VOLUMES must be 0 or 1."
+
+# Whole MiB/GiB/TiB size -> MiB. Callers validate the format first.
+size_to_mib() {
+  [[ "$1" =~ ^([1-9][0-9]*)(MiB|GiB|TiB)$ ]] || return 1
+  case "${BASH_REMATCH[2]}" in
+    MiB) printf '%s\n' "${BASH_REMATCH[1]}" ;;
+    GiB) printf '%s\n' "$((BASH_REMATCH[1] * 1024))" ;;
+    TiB) printf '%s\n' "$((BASH_REMATCH[1] * 1024 * 1024))" ;;
+  esac
+}
+size_to_mib "$VM_DISK" >/dev/null \
+  || die "VM_DISK must be a whole MiB/GiB/TiB value (for example 15GiB); got '$VM_DISK'."
+# The VM root disk holds the OS, toolchains, workspaces and /var/lib/docker.
+# DOCKER_DISK_SIZE grows it so a class keeps at least that much for Docker.
+VM_ROOT_DISK="$VM_DISK"
+if [[ -n "$DOCKER_DISK_SIZE" ]]; then
+  size_to_mib "$DOCKER_DISK_SIZE" >/dev/null \
+    || die "DOCKER_DISK_SIZE must be a whole MiB/GiB/TiB value (for example 8GiB); got '$DOCKER_DISK_SIZE'."
+  root_mib=$(( $(size_to_mib "$VM_DISK") + $(size_to_mib "$DOCKER_DISK_SIZE") ))
+  if (( root_mib % 1024 == 0 )); then
+    VM_ROOT_DISK="$((root_mib / 1024))GiB"
+  else
+    VM_ROOT_DISK="${root_mib}MiB"
+  fi
+  unset root_mib
+fi
+if [[ -n "$DOCKER_BUILD_CACHE_LIMIT" ]]; then
+  [[ "$DOCKER_BUILD_CACHE_LIMIT" =~ ^([1-9][0-9]*)(MB|GB|TB)$ ]] \
+    || die "DOCKER_BUILD_CACHE_LIMIT must look like 8GB, 512MB or 1TB (Docker units); got '$DOCKER_BUILD_CACHE_LIMIT'."
+  # Docker parses these units as binary (GB = GiB), so they compare in MiB.
+  case "${BASH_REMATCH[2]}" in
+    MB) cache_mib="${BASH_REMATCH[1]}" ;;
+    GB) cache_mib="$((BASH_REMATCH[1] * 1024))" ;;
+    TB) cache_mib="$((BASH_REMATCH[1] * 1024 * 1024))" ;;
+  esac
+  if [[ -n "$DOCKER_DISK_SIZE" ]] && (( cache_mib > $(size_to_mib "$DOCKER_DISK_SIZE") )); then
+    printf 'WARNING: DOCKER_BUILD_CACHE_LIMIT=%s is larger than DOCKER_DISK_SIZE=%s; images and containers need room too.\n' \
+      "$DOCKER_BUILD_CACHE_LIMIT" "$DOCKER_DISK_SIZE" >&2
+  fi
+  unset cache_mib
+fi
 [[ "$RUNNER_CLASS" =~ ^(general|flutter)$ ]] || die "RUNNER_CLASS must be general or flutter."
 [[ "$FLUTTER_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || die "FLUTTER_VERSION looks invalid."
 if [[ "$RUNNER_LABELS" == *flutter* && "$RUNNER_CLASS" != flutter ]]; then
@@ -829,6 +878,23 @@ write_generated_guest_script() {
   ' bash "$source_script" "$writer" "$dest"
 }
 
+# With DOCKER_DISK_SIZE set, report a VM whose Docker filesystem has less free
+# space than promised (an existing VM whose root disk was grown while it ran
+# only expands its filesystem on the next boot or via resize-runner-storage.sh).
+check_docker_space() {
+  local vm="$1" avail_bytes want_bytes
+  [[ -n "$DOCKER_DISK_SIZE" ]] || return 0
+  want_bytes=$(( $(size_to_mib "$DOCKER_DISK_SIZE") * 1024 * 1024 ))
+  avail_bytes="$(incus exec "$vm" -- df -B1 --output=avail /var/lib/docker 2>/dev/null | awk 'NR==2 {print $1}' || true)"
+  if [[ ! "$avail_bytes" =~ ^[0-9]+$ ]]; then
+    warn "Could not read free space for /var/lib/docker in '$vm'."
+  elif (( avail_bytes < want_bytes )); then
+    warn "'$vm' has only $((avail_bytes / 1024 / 1024)) MiB free for Docker; DOCKER_DISK_SIZE=$DOCKER_DISK_SIZE. Grow it with: sudo ./resize-runner-storage.sh --vm $vm --vm-size $VM_ROOT_DISK"
+  else
+    log "🐳 '$vm' has $((avail_bytes / 1024 / 1024)) MiB free for Docker (DOCKER_DISK_SIZE=$DOCKER_DISK_SIZE, root disk $VM_ROOT_DISK)."
+  fi
+}
+
 # Push the canonical docker-limits installer into a running VM and apply it.
 apply_docker_limits_to_guest() {
   local vm="$1"
@@ -843,6 +909,7 @@ apply_docker_limits_to_guest() {
   fi
   incus exec "$vm" --env INSTALL_DAILY_CLEANUP="${DAILY_CLEANUP:-1}" \
     --env DAILY_CLEANUP_VOLUMES="${DAILY_CLEANUP_VOLUMES:-0}" \
+    --env DOCKER_BUILD_CACHE_LIMIT="${DOCKER_BUILD_CACHE_LIMIT:-default}" \
     -- bash /root/apply-docker-limits
   incus exec "$vm" -- rm -f /root/apply-docker-limits /root/runner-daily-cleanup
 }
@@ -1051,7 +1118,7 @@ ensure_base_vm() {
   if golden_snapshot_exists; then
     [[ "$(incus config get "$BASE_VM" user.seele.role)" == base-v1 ]] \
       || die "'$BASE_VM' has the expected snapshot name but is not owned by this provisioner."
-    set_vm_root_limits "$BASE_VM" "$VM_DISK"
+    set_vm_root_limits "$BASE_VM" "$VM_ROOT_DISK"
     log "✨ Golden Trotter snapshot already exists; package installation is skipped."
     return
   fi
@@ -1063,7 +1130,7 @@ ensure_base_vm() {
     [[ "$(incus config get "$BASE_VM" user.seele.role)" == base-v1 ]] \
       || die "Instance '$BASE_VM' already exists and is not owned by this provisioner. Rename it or choose another BASE_VM."
   fi
-  set_vm_root_limits "$BASE_VM" "$VM_DISK"
+  set_vm_root_limits "$BASE_VM" "$VM_ROOT_DISK"
   if [[ "$(incus list "$BASE_VM" --format csv -c s | head -n1)" == RUNNING ]]; then
     log "Restarting the incomplete base VM so its Incus agent device is loaded"
     incus restart "$BASE_VM" --timeout 120 || incus restart "$BASE_VM" --force
@@ -1088,6 +1155,7 @@ ensure_base_vm() {
       --env GUEST_SWAP_SIZE="$GUEST_SWAP_SIZE" --env DAILY_CLEANUP="$DAILY_CLEANUP" \
       --env DAILY_CLEANUP_VOLUMES="$DAILY_CLEANUP_VOLUMES" \
       --env RUNNER_CLASS="$RUNNER_CLASS" --env FLUTTER_VERSION="$FLUTTER_VERSION" \
+      --env DOCKER_BUILD_CACHE_LIMIT="${DOCKER_BUILD_CACHE_LIMIT:-default}" \
       -- bash /root/base-bootstrap.sh
     incus exec "$BASE_VM" -- rm -f /root/base-bootstrap.sh
   fi
@@ -1396,9 +1464,10 @@ ensure_runner_vm() {
       || die "Instance '$name' already exists and is not owned by this provisioner. Rename it before continuing."
   fi
   incus config set "$name" user.seele.fleet_prefix="$RUNNER_PREFIX"
-  set_vm_root_limits "$name" "$VM_DISK"
+  set_vm_root_limits "$name" "$VM_ROOT_DISK"
   incus start "$name" 2>/dev/null || true
   wait_for_vm "$name"
+  check_docker_space "$name"
 
   if incus exec "$name" -- test -e /opt/actions-runner/.runner; then
     remote="$(runner_remote_state "$name")"
@@ -1551,9 +1620,10 @@ ensure_forgejo_runner_vm() {
       || die "Instance '$name' already exists and is not an owned Forgejo runner."
   fi
   incus config set "$name" user.seele.fleet_prefix="$RUNNER_PREFIX"
-  set_vm_root_limits "$name" "$VM_DISK"
+  set_vm_root_limits "$name" "$VM_ROOT_DISK"
   incus start "$name" 2>/dev/null || true
   wait_for_vm "$name"
+  check_docker_space "$name"
 
   record="$(forgejo_runner_record "$name")"
   if incus exec "$name" -- test -s /home/runner/runner-config.yml; then
