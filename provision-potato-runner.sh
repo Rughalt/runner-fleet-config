@@ -3,20 +3,20 @@ set -Eeuo pipefail
 shopt -s inherit_errexit
 
 # Install one persistent Actions runner directly on an Ubuntu host. This script
-# does not install, remove, or prune host Docker. After the runner is
-# registered it runs apply-docker-limits.sh, which merges builder GC and log
-# rotation into daemon.json without clobbering other keys and restarts Docker
-# only when no containers are running.
+# can install Ubuntu's docker.io when no Docker is installed. It never removes
+# Docker packages. Repository mode leaves pre-existing Docker configuration
+# alone by default; organization and Forgejo installs retain their tuning defaults.
 
 load_local_env() {
-  local env_path="${ENV_FILE:-$PWD/.env}" line key value
+  local env_path="${ENV_FILE:-$PWD/.env}" line key value line_no=0
   [[ -e "$env_path" ]] || return 0
   [[ -f "$env_path" ]] || { printf 'ERROR: %s is not a regular file.\n' "$env_path" >&2; exit 1; }
   while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1))
     line="${line%$'\r'}"
     [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
     [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] \
-      || { printf 'ERROR: invalid .env line: %s\n' "$line" >&2; exit 1; }
+      || { printf 'ERROR: invalid .env line: %s\n' "$line_no" >&2; exit 1; }
     key="${BASH_REMATCH[2]}"
     value="${BASH_REMATCH[3]}"
     value="${value#"${value%%[![:space:]]*}"}"
@@ -26,7 +26,8 @@ load_local_env() {
     fi
     case "$key" in
       RUNNER_PROVIDER|RUNNER_NAME|RUNNER_USER|RUNNER_PASSWORDLESS_SUDO|HOST_SWAP_SIZE|APT_FORCE_IPV4|\
-      GH_TOKEN|ORG|RUNNER_GROUP|GITHUB_LABELS|RUNNER_VERSION|REPLACE_OFFLINE_RUNNER|\
+      GH_TOKEN|ORG|GITHUB_REPO|RUNNER_GROUP|GITHUB_LABELS|RUNNER_VERSION|REPLACE_OFFLINE_RUNNER|\
+      INSTALL_DOCKER|APPLY_DOCKER_LIMITS|ALLOW_PUBLIC_GITHUB_REPO|\
       FORGEJO_URL|FORGEJO_API_TOKEN|FORGEJO_TOKEN|FORGEJO_SCOPE|FORGEJO_LABELS|\
       FORGEJO_RUNNER_VERSION|ALLOW_INSECURE_FORGEJO)
         if [[ ! -v "$key" ]]; then
@@ -50,6 +51,13 @@ HOST_SWAP_SIZE="${HOST_SWAP_SIZE:-0}"
 APT_FORCE_IPV4="${APT_FORCE_IPV4:-auto}"
 
 ORG="${ORG:-}"
+GITHUB_REPO="${GITHUB_REPO:-}"
+INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
+APPLY_DOCKER_LIMITS="${APPLY_DOCKER_LIMITS:-auto}"
+ALLOW_PUBLIC_GITHUB_REPO="${ALLOW_PUBLIC_GITHUB_REPO:-0}"
+DOCKER_INSTALLED_NOW=0
+# Admin credentials are needed only by this shell, never by runner/service setup.
+export -n GH_TOKEN
 RUNNER_GROUP="${RUNNER_GROUP:-Default}"
 GITHUB_LABELS="${GITHUB_LABELS:-cakecat,potato,mikrus}"
 RUNNER_VERSION="${RUNNER_VERSION:-latest}"
@@ -98,7 +106,8 @@ The script reads a safe allowlist from .env in the current directory.
 GitHub requires:
   RUNNER_PROVIDER=github
   GH_TOKEN=...
-  ORG=...
+  GITHUB_REPO=OWNER/REPOSITORY  (personal repository; set this OR ORG)
+  ORG=...                       (organization runner)
 
 Forgejo requires:
   RUNNER_PROVIDER=forgejo
@@ -112,6 +121,9 @@ Common optional settings:
   RUNNER_PASSWORDLESS_SUDO=0
   HOST_SWAP_SIZE=0          Set e.g. 1G to create swap only if none is active.
   APT_FORCE_IPV4=auto
+  INSTALL_DOCKER=1          Install Ubuntu docker.io only if no Docker exists.
+  APPLY_DOCKER_LIMITS=auto  Skip tuning existing Docker in GitHub repo mode.
+  ALLOW_PUBLIC_GITHUB_REPO=0  Public repos require deliberate opt-in.
 EOF
 }
 
@@ -145,6 +157,23 @@ resolve_runner_name() {
 [[ "$APT_FORCE_IPV4" =~ ^(auto|0|1)$ ]] || die "APT_FORCE_IPV4 must be auto, 0, or 1."
 [[ "$REPLACE_OFFLINE_RUNNER" =~ ^[01]$ ]] || die "REPLACE_OFFLINE_RUNNER must be 0 or 1."
 [[ "$ALLOW_INSECURE_FORGEJO" =~ ^[01]$ ]] || die "ALLOW_INSECURE_FORGEJO must be 0 or 1."
+[[ "$INSTALL_DOCKER" =~ ^[01]$ ]] || die "INSTALL_DOCKER must be 0 or 1."
+[[ "$APPLY_DOCKER_LIMITS" =~ ^(auto|0|1)$ ]] || die "APPLY_DOCKER_LIMITS must be auto, 0, or 1."
+[[ "$ALLOW_PUBLIC_GITHUB_REPO" =~ ^[01]$ ]] || die "ALLOW_PUBLIC_GITHUB_REPO must be 0 or 1."
+if [[ "$RUNNER_PROVIDER" == github && "$MODE" =~ ^(install|cleanup)$ ]]; then
+  [[ -n "${GH_TOKEN:-}" && "$GH_TOKEN" =~ ^[A-Za-z0-9_]+$ ]] || die "Set GH_TOKEN to a valid GitHub PAT."
+  if [[ -n "$GITHUB_REPO" ]]; then
+    [[ -z "$ORG" ]] || die "Set GITHUB_REPO or ORG, not both."
+    [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$ && "${GITHUB_REPO#*/}" != . && "${GITHUB_REPO#*/}" != .. ]] \
+      || die "GITHUB_REPO must be OWNER/REPOSITORY."
+    GITHUB_RUNNERS_ENDPOINT="/repos/$GITHUB_REPO/actions/runners"
+    GITHUB_RUNNER_URL="https://github.com/$GITHUB_REPO"
+  else
+    [[ "$ORG" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "Set ORG or GITHUB_REPO=OWNER/REPOSITORY."
+    GITHUB_RUNNERS_ENDPOINT="/orgs/$ORG/actions/runners"
+    GITHUB_RUNNER_URL="https://github.com/$ORG"
+  fi
+fi
 
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "Another potato provisioner is already running."
@@ -212,9 +241,6 @@ preflight() {
   source /etc/os-release
   [[ "${ID:-}" == ubuntu ]] || die "This script supports Ubuntu; detected ${ID:-unknown}."
   command -v systemctl >/dev/null || die "systemd is required."
-  command -v docker >/dev/null || die "Docker is not installed. Install/configure it first; this script will not alter it."
-  systemctl is-active --quiet docker || die "Docker exists but is not active. Start it yourself before provisioning."
-  docker info >/dev/null 2>&1 || die "The existing Docker daemon is not usable by root."
   case "$(dpkg --print-architecture)" in amd64|arm64) : ;; *) die "Only amd64 and arm64 are supported." ;; esac
   local connect_host
   if [[ "$RUNNER_PROVIDER" == github ]]; then
@@ -224,7 +250,32 @@ preflight() {
     connect_host="${FORGEJO_URL#*://}"; connect_host="${connect_host%%/*}"; connect_host="${connect_host%%:*}"
   fi
   getent ahosts "$connect_host" >/dev/null || die "DNS lookup failed for $connect_host."
-  log "✅ Ubuntu and the existing Docker daemon are ready; Docker configuration remains untouched."
+  log "✅ Ubuntu and Git provider DNS are ready."
+}
+
+ensure_docker() {
+  if ! command -v docker >/dev/null; then
+    [[ "$INSTALL_DOCKER" == 1 ]] || die "Docker is missing and INSTALL_DOCKER=0."
+    if command -v dockerd >/dev/null || systemctl cat docker.service >/dev/null 2>&1 \
+      || { dpkg-query -W -f='${db:Status-Status}\n' docker.io docker-ce docker-ce-cli 2>/dev/null || true; } \
+        | grep -Exq 'installed|unpacked|half-installed|half-configured|triggers-awaited|triggers-pending'; then
+      die "Found an existing Docker installation without a usable CLI. Repair it first; no packages were replaced."
+    fi
+    log "🐳 Docker not found; installing Ubuntu's docker.io package."
+    host_apt --no-remove docker.io
+    systemctl enable --now docker.service
+    DOCKER_INSTALLED_NOW=1
+  fi
+  systemctl is-active --quiet docker || die "Docker exists but is not active. Start it before provisioning."
+  docker info >/dev/null 2>&1 || die "The Docker daemon is not usable by root."
+}
+
+maybe_apply_docker_limits() {
+  if [[ "$APPLY_DOCKER_LIMITS" == 1 || ( "$APPLY_DOCKER_LIMITS" == auto && ( "$RUNNER_PROVIDER" != github || -z "$GITHUB_REPO" || "$DOCKER_INSTALLED_NOW" == 1 ) ) ]]; then
+    "$SCRIPT_DIR/apply-docker-limits.sh" --apply --local
+  else
+    log "🐳 Leaving Docker configuration unchanged."
+  fi
 }
 
 ensure_runner_user() {
@@ -244,16 +295,17 @@ ensure_runner_user() {
 
 github_api() {
   local method="$1" path="$2"; shift 2
-  curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 60 \
-    -X "$method" -H 'Accept: application/vnd.github+json' \
-    -H "Authorization: Bearer $GH_TOKEN" -H 'X-GitHub-Api-Version: 2022-11-28' \
-    "https://api.github.com${path}" "$@"
+  # Pass the PAT through stdin, not through the curl argument list.
+  printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
+    curl -fsS --config - --retry 4 --retry-all-errors --connect-timeout 10 --max-time 60 \
+      -X "$method" -H 'Accept: application/vnd.github+json' \
+      -H 'X-GitHub-Api-Version: 2022-11-28' "https://api.github.com${path}" "$@"
 }
 
 github_runner_record() {
   local page=1 response record total
   while :; do
-    response="$(github_api GET "/orgs/$ORG/actions/runners?per_page=100&page=$page")"
+    response="$(github_api GET "$GITHUB_RUNNERS_ENDPOINT?per_page=100&page=$page")"
     record="$(jq -c --arg n "$RUNNER_NAME" '.runners[] | select(.name == $n)' <<<"$response" | head -n1)"
     [[ -z "$record" ]] || { printf '%s\n' "$record"; return; }
     total="$(jq -r '.total_count' <<<"$response")"
@@ -289,7 +341,7 @@ forgejo_runner_record() {
 github_runner_names() {
   local page=1 response total
   while :; do
-    response="$(github_api GET "/orgs/$ORG/actions/runners?per_page=100&page=$page")"
+    response="$(github_api GET "$GITHUB_RUNNERS_ENDPOINT?per_page=100&page=$page")"
     jq -r '.runners[].name' <<<"$response"
     total="$(jq -r '.total_count' <<<"$response")"
     ((page * 100 >= total)) && break
@@ -314,10 +366,6 @@ choose_available_cakecat_name() {
   local start i candidate registered_names
 
   if [[ "$RUNNER_PROVIDER" == github ]]; then
-    [[ -n "${GH_TOKEN:-}" ]] || die "GH_TOKEN is required before a free cakecat name can be selected."
-    [[ "$ORG" =~ ^[A-Za-z0-9_.-]+$ ]] || die "ORG is required and invalid."
-    github_api GET "/orgs/$ORG/actions/runners?per_page=1" >/dev/null \
-      || die "GH_TOKEN cannot inspect runners in $ORG."
     registered_names="$(github_runner_names)"
   else
     [[ -n "$FORGEJO_URL" && -n "$FORGEJO_API_TOKEN" ]] \
@@ -347,8 +395,8 @@ choose_available_cakecat_name() {
 write_state() {
   install -d -o root -g root -m 0700 "$STATE_DIR"
   jq -n --arg provider "$RUNNER_PROVIDER" --arg name "$RUNNER_NAME" --arg user "$RUNNER_USER" \
-    --arg org "$ORG" --arg group "$RUNNER_GROUP" --arg url "$FORGEJO_URL" --arg scope "$FORGEJO_SCOPE" \
-    '{provider:$provider,name:$name,user:$user,org:$org,group:$group,forgejo_url:$url,forgejo_scope:$scope}' \
+    --arg org "$ORG" --arg repo "$GITHUB_REPO" --arg group "$RUNNER_GROUP" --arg url "$FORGEJO_URL" --arg scope "$FORGEJO_SCOPE" \
+    '{provider:$provider,name:$name,user:$user,org:$org,github_repo:$repo,group:$group,forgejo_url:$url,forgejo_scope:$scope}' \
     >"$STATE_FILE"
   chmod 0600 "$STATE_FILE"
   printf '%s\n' "$RUNNER_NAME" >"$NAME_FILE"
@@ -357,11 +405,17 @@ write_state() {
 
 assert_state_matches() {
   [[ -s "$STATE_FILE" ]] || return 0
-  local old_provider old_name
+  local old_provider old_name old_org old_repo
   old_provider="$(jq -er '.provider' "$STATE_FILE")"
   old_name="$(jq -er '.name' "$STATE_FILE")"
   [[ "$old_provider" == "$RUNNER_PROVIDER" && "$old_name" == "$RUNNER_NAME" ]] \
     || die "This host already manages '$old_name' ($old_provider). Use its matching .env with --cleanup first."
+  if [[ "$RUNNER_PROVIDER" == github ]]; then
+    old_org="$(jq -er '.org // ""' "$STATE_FILE")"
+    old_repo="$(jq -er '.github_repo // ""' "$STATE_FILE")"
+    [[ "${old_org,,}" == "${ORG,,}" && "${old_repo,,}" == "${GITHUB_REPO,,}" ]] \
+      || die "The configured GitHub scope differs from managed state; refusing to alter this runner."
+  fi
 }
 
 apply_runner_env_dropin() {
@@ -378,17 +432,15 @@ apply_runner_env_dropin() {
 }
 
 install_github_runner() {
-  [[ -n "${GH_TOKEN:-}" ]] || die "GH_TOKEN is required."
-  [[ "$ORG" =~ ^[A-Za-z0-9_.-]+$ ]] || die "ORG is required and invalid."
-  github_api GET "/orgs/$ORG/actions/runners?per_page=1" >/dev/null \
-    || die "GH_TOKEN cannot administer runners in $ORG."
-
-  local record status replace=0 api_json latest version arch asset url digest archive token service
+  local record status replace=0 api_json latest version arch asset url digest archive token service local_url
   record="$(github_runner_record)"
   if [[ -f "$GITHUB_DIR/.runner" ]]; then
     [[ -f "$GITHUB_DIR/$MANAGED_MARKER" ]] || die "$GITHUB_DIR contains an unmanaged runner; refusing to adopt it."
     [[ "$(jq -r '.agentName // empty' "$GITHUB_DIR/.runner")" == "$RUNNER_NAME" ]] \
       || die "Local GitHub runner name differs from RUNNER_NAME."
+    local_url="$(jq -r '.gitHubUrl // empty' "$GITHUB_DIR/.runner")"; local_url="${local_url%/}"
+    [[ "${local_url,,}" == "${GITHUB_RUNNER_URL,,}" || ( -z "$local_url" && -z "$GITHUB_REPO" ) ]] \
+      || die "The local runner registers to a different GitHub URL."
     [[ -n "$record" ]] || die "Local runner exists but its GitHub registration is missing. Run --cleanup with matching settings first."
     service="$(cat "$GITHUB_DIR/.service" 2>/dev/null || true)"
     if [[ -z "$service" ]]; then
@@ -436,9 +488,10 @@ install_github_runner() {
   chown root:root "$GITHUB_DIR/$MANAGED_MARKER"
   (cd "$GITHUB_DIR" && ./bin/installdependencies.sh)
 
-  token="$(github_api POST "/orgs/$ORG/actions/runners/registration-token" | jq -er '.token')"
-  local -a args=(--unattended --url "https://github.com/$ORG" --token "$token" --name "$RUNNER_NAME" \
-    --runnergroup "$RUNNER_GROUP" --work _work --labels "$GITHUB_LABELS")
+  token="$(github_api POST "$GITHUB_RUNNERS_ENDPOINT/registration-token" | jq -er '.token')"
+  local -a args=(--unattended --url "$GITHUB_RUNNER_URL" --token "$token" --name "$RUNNER_NAME" \
+    --work _work --labels "$GITHUB_LABELS")
+  [[ -n "$GITHUB_REPO" ]] || args+=(--runnergroup "$RUNNER_GROUP")
   [[ "$replace" != 1 ]] || args+=(--replace)
   (cd "$GITHUB_DIR" && runuser -u "$RUNNER_USER" -- ./config.sh "${args[@]}")
   token=""
@@ -449,7 +502,7 @@ install_github_runner() {
   (cd "$GITHUB_DIR" && ./svc.sh start)
   systemctl is-active --quiet "$service" || die "GitHub runner service failed to start."
   write_state
-  log "🐈✨ $RUNNER_NAME joined GitHub organization $ORG / $RUNNER_GROUP."
+  log "🐈✨ $RUNNER_NAME joined $GITHUB_RUNNER_URL."
 }
 
 forgejo_latest_version() {
@@ -592,18 +645,18 @@ restart_runner() {
 
 cleanup_runner() {
   [[ -s "$STATE_FILE" ]] || die "No managed potato runner state exists; refusing broad cleanup."
-  local provider name org url scope record id endpoint service
+  local provider name url scope record id endpoint service
   provider="$(jq -er '.provider' "$STATE_FILE")"; name="$(jq -er '.name' "$STATE_FILE")"
   [[ "$provider" == "$RUNNER_PROVIDER" && "$name" == "$RUNNER_NAME" ]] \
     || die "Use the same RUNNER_PROVIDER and RUNNER_NAME that created this runner."
   if [[ "$provider" == github ]]; then
     [[ -n "${GH_TOKEN:-}" ]] || die "GH_TOKEN is required to remove the remote GitHub registration."
-    org="$(jq -er '.org' "$STATE_FILE")"; [[ "$ORG" == "$org" ]] || die "ORG differs from managed state ($org)."
+    assert_state_matches
     record="$(github_runner_record)"; id=""
     [[ -z "$record" ]] || id="$(jq -r '.id // empty' <<<"$record")"
     service="$(cat "$GITHUB_DIR/.service" 2>/dev/null || true)"
     [[ -z "$service" ]] || systemctl stop "$service" || true
-    [[ -z "$id" ]] || github_api DELETE "/orgs/$ORG/actions/runners/$id" >/dev/null
+    [[ -z "$id" ]] || github_api DELETE "$GITHUB_RUNNERS_ENDPOINT/$id" >/dev/null
     if [[ -f "$GITHUB_DIR/$MANAGED_MARKER" ]]; then
       [[ -z "$service" ]] || (cd "$GITHUB_DIR" && ./svc.sh uninstall) || true
       rm -rf -- "$GITHUB_DIR"
@@ -638,17 +691,26 @@ main() {
   preflight
   # Runner basics only. Never install postgresql: CI services run in containers.
   host_apt ca-certificates curl git gnupg jq sudo tar gzip
+  assert_state_matches
+  if [[ "$RUNNER_PROVIDER" == github ]]; then
+    if [[ -n "$GITHUB_REPO" && "$ALLOW_PUBLIC_GITHUB_REPO" != 1 ]]; then
+      github_api GET "/repos/$GITHUB_REPO" | jq -e '.private == true' >/dev/null \
+        || die "Repository must be confirmed private. Use ALLOW_PUBLIC_GITHUB_REPO=1 only on a dedicated host for trusted workflows."
+    fi
+    github_api GET "$GITHUB_RUNNERS_ENDPOINT?per_page=1" >/dev/null \
+      || die "GH_TOKEN cannot administer runners at $GITHUB_RUNNER_URL."
+  fi
+  ensure_docker
   ensure_optional_swap
   ensure_runner_user
   install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0755 /opt/hostedtoolcache
   choose_available_cakecat_name
-  assert_state_matches
   if [[ "$RUNNER_PROVIDER" == github ]]; then
     install_github_runner
   else
     install_forgejo_runner
   fi
-  "$SCRIPT_DIR/apply-docker-limits.sh" --apply --local
+  maybe_apply_docker_limits
   show_status
 }
 
