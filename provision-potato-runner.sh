@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 shopt -s inherit_errexit
 
-# Install one persistent Actions runner directly on an Ubuntu host. This script
+# Install persistent Actions runners directly on an Ubuntu host. This script
 # can install Ubuntu's docker.io when no Docker is installed. It never removes
 # Docker packages. Repository mode leaves pre-existing Docker configuration
 # alone by default; organization and Forgejo installs retain their tuning defaults.
@@ -71,10 +71,7 @@ FORGEJO_LABELS="${FORGEJO_LABELS:-docker:docker://node:20-bookworm}"
 FORGEJO_RUNNER_VERSION="${FORGEJO_RUNNER_VERSION:-latest}"
 ALLOW_INSECURE_FORGEJO="${ALLOW_INSECURE_FORGEJO:-0}"
 
-readonly STATE_DIR=/etc/runner-fleet-config
-readonly STATE_FILE="$STATE_DIR/potato-runner.json"
-readonly NAME_FILE="$STATE_DIR/potato-runner-name"
-readonly GITHUB_DIR=/opt/actions-runner
+readonly PRIMARY_STATE_DIR=/etc/runner-fleet-config
 readonly FORGEJO_CONFIG_DIR=/etc/forgejo-runner
 readonly FORGEJO_CONFIG="$FORGEJO_CONFIG_DIR/runner-config.yml"
 readonly MANAGED_MARKER=.runner-fleet-managed
@@ -97,9 +94,13 @@ usage() {
   cat <<'EOF'
 Usage:
   sudo ./provision-potato-runner.sh
-  sudo ./provision-potato-runner.sh --status
-  sudo ./provision-potato-runner.sh --restart
-  sudo ./provision-potato-runner.sh --cleanup
+  sudo ./provision-potato-runner.sh --add-repo OWNER/REPOSITORY
+  sudo ./provision-potato-runner.sh --status [OWNER/REPOSITORY]
+  sudo ./provision-potato-runner.sh --restart [OWNER/REPOSITORY]
+  sudo ./provision-potato-runner.sh --cleanup [OWNER/REPOSITORY]
+
+--add-repo registers a separate service on an existing GitHub potato.
+Pass the repository to manage that extra service. Omit it for the primary.
 
 The script reads a safe allowlist from .env in the current directory.
 
@@ -129,12 +130,35 @@ EOF
 
 case "${1:-}" in
   "") : ;;
+  --add-repo) [[ $# == 2 ]] || die "Expected --add-repo OWNER/REPOSITORY." ;;
   --status) MODE=status ;;
   --restart) MODE=restart ;;
   --cleanup) MODE=cleanup ;;
   --help|-h) usage; exit 0 ;;
   *) die "Unknown option: $1 (use --help)." ;;
 esac
+
+EXTRA_REPO=0
+(( $# <= 2 )) || die "Too many arguments."
+if (( $# == 2 )); then
+  [[ -n "$1" && -n "$2" && "$RUNNER_PROVIDER" == github ]] || die "Expected a GitHub OWNER/REPOSITORY."
+  EXTRA_REPO=1
+  GITHUB_REPO="${2,,}"
+  ORG=""
+fi
+if [[ "$RUNNER_PROVIDER" == github && -n "$GITHUB_REPO" ]]; then
+  [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$ && "${GITHUB_REPO#*/}" != . && "${GITHUB_REPO#*/}" != .. ]] \
+    || die "GITHUB_REPO must be OWNER/REPOSITORY."
+fi
+if (( EXTRA_REPO )); then
+  STATE_DIR="$PRIMARY_STATE_DIR/repos/$GITHUB_REPO"
+  GITHUB_DIR="/opt/actions-runner-repos/$GITHUB_REPO"
+else
+  STATE_DIR="$PRIMARY_STATE_DIR"
+  GITHUB_DIR=/opt/actions-runner
+fi
+readonly STATE_FILE="$STATE_DIR/potato-runner.json"
+readonly NAME_FILE="$STATE_DIR/potato-runner-name"
 
 resolve_runner_name() {
   [[ -z "$RUNNER_NAME" ]] || return 0
@@ -164,8 +188,6 @@ if [[ "$RUNNER_PROVIDER" == github && "$MODE" =~ ^(install|cleanup)$ ]]; then
   [[ -n "${GH_TOKEN:-}" && "$GH_TOKEN" =~ ^[A-Za-z0-9_]+$ ]] || die "Set GH_TOKEN to a valid GitHub PAT."
   if [[ -n "$GITHUB_REPO" ]]; then
     [[ -z "$ORG" ]] || die "Set GITHUB_REPO or ORG, not both."
-    [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$ && "${GITHUB_REPO#*/}" != . && "${GITHUB_REPO#*/}" != .. ]] \
-      || die "GITHUB_REPO must be OWNER/REPOSITORY."
     GITHUB_RUNNERS_ENDPOINT="/repos/$GITHUB_REPO/actions/runners"
     GITHUB_RUNNER_URL="https://github.com/$GITHUB_REPO"
   else
@@ -177,6 +199,16 @@ fi
 
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "Another potato provisioner is already running."
+if (( EXTRA_REPO )); then
+  primary="$PRIMARY_STATE_DIR/potato-runner.json"
+  [[ -s "$primary" && "$(jq -er '.provider' "$primary")" == github ]] || die "A managed GitHub potato is required."
+  primary_repo="$(jq -r '.github_repo // ""' "$primary")"
+  [[ "${primary_repo,,}" != "$GITHUB_REPO" ]] || die "This is the primary repository. Omit the repository argument."
+  RUNNER_NAME="$(jq -er '.name | select(length > 0)' "$primary")"
+  RUNNER_USER="$(jq -er '.user' "$primary")"
+  [[ "$RUNNER_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Invalid managed runner user."
+  [[ "$MODE" == install || -s "$STATE_FILE" ]] || die "No additional runner for $GITHUB_REPO."
+fi
 resolve_runner_name
 [[ -z "$RUNNER_NAME" || "$RUNNER_NAME" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Persisted RUNNER_NAME is invalid."
 
@@ -428,7 +460,7 @@ apply_runner_env_dropin() {
     source "$1"
     write_apply_runner_env_script "$2"
   ' bash "$SCRIPT_DIR/fix-runner-tools.sh" "$script"
-  env RUNNER_USER="$RUNNER_USER" FIX_CACHE_OWNER="$RUNNER_USER" "$script" "$service"
+  env RUNNER_USER="$RUNNER_USER" FIX_CACHE_OWNER="$RUNNER_USER" FIX_RUNNER_PATH="$GITHUB_DIR/.path" "$script" "$service"
 }
 
 install_github_runner() {
@@ -486,7 +518,7 @@ install_github_runner() {
   tar -xzf "$archive" -C "$GITHUB_DIR" --no-same-owner
   chown -R "$RUNNER_USER:$RUNNER_USER" "$GITHUB_DIR"
   chown root:root "$GITHUB_DIR/$MANAGED_MARKER"
-  (cd "$GITHUB_DIR" && ./bin/installdependencies.sh)
+  (( EXTRA_REPO )) || (cd "$GITHUB_DIR" && ./bin/installdependencies.sh)
 
   token="$(github_api POST "$GITHUB_RUNNERS_ENDPOINT/registration-token" | jq -er '.token')"
   local -a args=(--unattended --url "$GITHUB_RUNNER_URL" --token "$token" --name "$RUNNER_NAME" \
@@ -645,6 +677,9 @@ restart_runner() {
 
 cleanup_runner() {
   [[ -s "$STATE_FILE" ]] || die "No managed potato runner state exists; refusing broad cleanup."
+  if (( ! EXTRA_REPO )) && compgen -G "$PRIMARY_STATE_DIR/repos/*/*/potato-runner.json" >/dev/null; then
+    die "Remove additional runners with --cleanup OWNER/REPOSITORY before cleaning up the primary."
+  fi
   local provider name url scope record id endpoint service
   provider="$(jq -er '.provider' "$STATE_FILE")"; name="$(jq -er '.name' "$STATE_FILE")"
   [[ "$provider" == "$RUNNER_PROVIDER" && "$name" == "$RUNNER_NAME" ]] \
@@ -676,7 +711,8 @@ cleanup_runner() {
       systemctl daemon-reload
     fi
   fi
-  rm -f -- "/etc/sudoers.d/90-${RUNNER_USER}-actions-runner" "$STATE_FILE" "$NAME_FILE"
+  (( EXTRA_REPO )) || rm -f -- "/etc/sudoers.d/90-${RUNNER_USER}-actions-runner"
+  rm -f -- "$STATE_FILE" "$NAME_FILE"
   rmdir "$STATE_DIR" 2>/dev/null || true
   log "🧹 Managed runner '$name' and its remote registration were removed. Docker and the runner user were retained."
 }
@@ -690,7 +726,7 @@ main() {
   TEMP_DIR="$(mktemp -d -t potato-runner.XXXXXXXX)"; chmod 700 "$TEMP_DIR"
   preflight
   # Runner basics only. Never install postgresql: CI services run in containers.
-  host_apt ca-certificates curl git gnupg jq sudo tar gzip
+  (( EXTRA_REPO )) || host_apt ca-certificates curl git gnupg jq sudo tar gzip
   assert_state_matches
   if [[ "$RUNNER_PROVIDER" == github ]]; then
     if [[ -n "$GITHUB_REPO" && "$ALLOW_PUBLIC_GITHUB_REPO" != 1 ]]; then
@@ -699,6 +735,11 @@ main() {
     fi
     github_api GET "$GITHUB_RUNNERS_ENDPOINT?per_page=1" >/dev/null \
       || die "GH_TOKEN cannot administer runners at $GITHUB_RUNNER_URL."
+  fi
+  if (( EXTRA_REPO )); then
+    install_github_runner
+    show_status
+    return
   fi
   ensure_docker
   ensure_optional_swap

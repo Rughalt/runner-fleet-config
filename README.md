@@ -43,7 +43,7 @@ a version directory is removed together with its `.complete` marker, and nested
 
 ## Direct runner on a small Ubuntu host (Mikr.us potato)
 
-`provision-potato-runner.sh` installs exactly one persistent runner directly on
+`provision-potato-runner.sh` installs a primary persistent runner directly on
 an Ubuntu (amd64/arm64) systemd host without Incus. If Docker is absent it
 installs Ubuntu's `docker.io` package and enables the daemon; it does not
 replace an existing install. A stopped or broken Docker install is reported
@@ -120,6 +120,32 @@ sudo ./provision-potato-runner.sh --cleanup
 Cleanup requires the matching provider token and settings. It removes the
 managed service, files, and remote runner registration, but retains the Linux
 user and leaves Docker untouched.
+
+### Add another GitHub repository to a potato
+
+Keep the primary configuration unchanged. Give the PAT access to the new
+repository with **Administration: Read and write**, or use a separate root-only
+env file with a PAT for that repository.
+
+```bash
+sudo ENV_FILE=/root/zimniok.env ./provision-potato-runner.sh --add-repo OWNER/NEW-REPO
+```
+
+This reuses the managed GitHub runner's name and Linux user, reads
+`GITHUB_LABELS` from the configuration and creates a separate systemd service
+and work directory under `/opt/actions-runner-repos/owner/new-repo`. Repeating
+the command checks the existing registration. The primary service stays up.
+**Jobs can run concurrently** and share the user, Docker daemon and host
+resources. Only combine repositories whose workflows you trust equally.
+
+```bash
+sudo ./provision-potato-runner.sh --status OWNER/NEW-REPO
+sudo ./provision-potato-runner.sh --restart OWNER/NEW-REPO
+sudo ENV_FILE=/root/zimniok.env ./provision-potato-runner.sh --cleanup OWNER/NEW-REPO
+```
+
+Omit the repository argument for the primary service. Remove additional
+registrations before cleaning up the primary.
 
 ## Runner classes and routing
 

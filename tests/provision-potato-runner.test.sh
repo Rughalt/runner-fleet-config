@@ -8,7 +8,7 @@ cd "$work"
 mkdir -p shim host fixture/bin
 export WORK="$work"
 export FIXTURE_LOG="$work/events"
-export PATH="$work/shim:$PATH"
+export PATH="$work/shim:/usr/bin:/bin"
 # Run the actual entry point against isolated paths and a synthetic Ubuntu host.
 sed -e 's/\$EUID -eq 0/1 -eq 1/' \
   -e "s|/etc/os-release|$work/host/os-release|g" \
@@ -65,10 +65,12 @@ case "$cmd" in
         jq -nc --arg digest "$(cut -d' ' -f1 "$WORK/digest")" \
           '{tag_name:"v1.2.3",assets:[{name:"actions-runner-linux-x64-1.2.3.tar.gz",browser_download_url:"https://github.com/download-fixture",digest:("sha256:"+$digest)}]}' ;;
       https://github.com/download-fixture) cp "$WORK/runner.tar.gz" "${@: -1}" ;;
-      'https://api.github.com/repos/queen/hers')
+      https://api.github.com/repos/queen/hers|https://api.github.com/repos/queen/other)
         printf '{"private":%s}\n' "${PRIVATE_REPO:-true}" ;;
       */actions/runners\?*)
-        if [[ -f "$WORK/host/runner/.runner" ]]; then
+        dir="$WORK/host/runner"
+        [[ "$u" != */queen/other/* ]] || dir+="-repos/queen/other"
+        if [[ -f "$dir/.runner" ]]; then
           printf '{"total_count":1,"runners":[{"name":"zimniok","id":123,"status":"online"}]}\n'
         else
           printf '{"total_count":0,"runners":[]}\n'
@@ -102,7 +104,9 @@ cat >fixture/svc.sh <<'SH'
 #!/usr/bin/env bash
 set -eu
 printf 'svc %s\n' "$*" >>"$FIXTURE_LOG"
-[[ "$1" != install ]] || echo actions.runner.fixture.service >.service
+if [[ "$1" == install ]]; then
+  echo "actions.runner.fixture.${PWD##*/}.service" >.service
+fi
 SH
 printf '#!/bin/sh\nexit 0\n' >fixture/bin/installdependencies.sh
 chmod +x fixture/{config.sh,svc.sh,bin/installdependencies.sh}
@@ -146,6 +150,27 @@ must_fail env REPO=queen/other GH_TOKEN=FAKE_PAT GITHUB_REPO=queen/other RUNNER_
 grep -q 'GitHub scope differs' out
 ! grep -q 'queen/other/actions' "$FIXTURE_LOG"
 
+must_fail run_repo --add-repo
+must_fail run_repo --add-repo queen/..
+must_fail run_repo --add-repo QUEEN/HERS
+must_fail env PRIVATE_REPO=false GH_TOKEN=FAKE_PAT bash ./provision.sh --add-repo queen/other
+grep -q 'Repository must be confirmed private' out
+: >"$FIXTURE_LOG"
+GH_TOKEN=FAKE_PAT GITHUB_REPO=queen/hers bash ./provision.sh --add-repo Queen/Other
+jq -e '.github_repo == "queen/other" and .name == "zimniok"' host/state/repos/queen/other/potato-runner.json >/dev/null
+grep '^config ' "$FIXTURE_LOG" | grep -q -- '--url https://github.com/queen/other .*--name zimniok'
+run_repo --add-repo queen/other
+[[ "$(grep -c /registration-token "$FIXTURE_LOG")" == 1 ]]
+if grep -Eq '^apt-get|^tune$|^usermod|docker.service' "$FIXTURE_LOG"; then exit 1; fi
+bash ./provision.sh --restart queen/other
+grep -qx 'systemctl restart actions.runner.fixture.other.service' "$FIXTURE_LOG"
+must_fail run_repo --cleanup
+grep -q 'Remove additional runners' out
+run_repo --cleanup queen/other
+grep -q -- '-X DELETE .*repos/queen/other/actions/runners/123' "$FIXTURE_LOG"
+[[ ! -e host/runner-repos/queen/other && -s host/runner/.runner ]]
+must_fail bash ./provision.sh --status queen/other
+: >"$FIXTURE_LOG"
 run_repo --cleanup
 grep -q -- '-X DELETE .*repos/queen/hers/actions/runners/123' "$FIXTURE_LOG"
 [[ ! -e host/state/potato-runner.json && -x shim/docker ]]
